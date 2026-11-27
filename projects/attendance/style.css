@@ -4,21 +4,22 @@
    ============================================================ */
 
 :root {
-  --bg: #f5f5f7;
+  color-scheme: light;
+  --bg: #f4f4f1;
   --surface: #ffffff;
-  --surface-soft: #f8f8fa;
-  --surface-sunken: #f1f1f4;
+  --surface-soft: #fbfbfa;
+  --surface-sunken: #f2f3f5;
   --ink: #1d1d1f;
-  --ink-2: #5f5f66;
-  --ink-3: #8e8e93;
-  --line: #e7e7eb;
-  --line-strong: #d9d9df;
+  --ink-2: #5f6368;
+  --ink-3: #66666c;
+  --line: #e3e5ea;
+  --line-strong: #d1d5db;
   --blue: #0071e3;
   --blue-deep: #0062c4;
   --blue-soft: #eaf4ff;
-  --green: #248a3d;
+  --green: #0f7b3e;
   --green-soft: #eaf7ed;
-  --red: #d70015;
+  --red: #c0392b;
   --red-soft: #fff0f1;
   --amber: #a05a00;
   --amber-soft: #fff7e8;
@@ -36,6 +37,11 @@
 
 html {
   background: var(--bg);
+  background-image:
+    linear-gradient(to right, rgba(55, 68, 95, 0.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(55, 68, 95, 0.035) 1px, transparent 1px);
+  background-size: 64px 64px;
+  background-attachment: fixed;
   color: var(--ink);
   font-family: var(--font);
   -webkit-text-size-adjust: 100%;
@@ -45,7 +51,7 @@ body {
   min-width: 320px;
   min-height: 100vh;
   margin: 0;
-  background: var(--bg);
+  background: transparent;
   line-height: 1.5;
 }
 
@@ -102,22 +108,28 @@ svg {
 
 .banner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  padding: 10px 20px;
+  gap: 6px 8px;
+  padding: 10px 16px;
   background: var(--red-soft);
   border-bottom: 1px solid #ffd4d8;
   color: #9a101f;
   font-size: 13px;
+  line-height: 1.5;
+  text-align: center;
 }
+
+.banner strong { white-space: nowrap; }
 
 .site-header {
   position: sticky;
   top: 0;
   z-index: 20;
-  background: rgba(245, 245, 247, 0.96);
-  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+  background: rgba(244, 244, 241, 0.92);
+  border-bottom: 1px solid var(--line);
+  backdrop-filter: blur(12px);
 }
 
 .header-inner {
@@ -180,6 +192,7 @@ svg {
 
 .brand-copy strong {
   font-size: 17px;
+  font-weight: 500;
   letter-spacing: -0.02em;
 }
 
@@ -252,8 +265,8 @@ svg {
   margin: 0 0 4px;
   color: var(--ink-3);
   font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
+  font-weight: 500;
+  letter-spacing: 0.01em;
 }
 
 .auth-view {
@@ -267,9 +280,9 @@ svg {
 .auth-promise h1 {
   max-width: 440px;
   margin: 0;
-  font-size: clamp(30px, 3.4vw, 40px);
-  font-weight: 700;
-  letter-spacing: -0.045em;
+  font-size: clamp(28px, 3.2vw, 36px);
+  font-weight: 500;
+  letter-spacing: -0.02em;
   line-height: 1.15;
 }
 
@@ -314,7 +327,8 @@ svg {
 .auth-card h2 {
   margin: 0 0 4px;
   font-size: 20px;
-  letter-spacing: -0.025em;
+  font-weight: 500;
+  letter-spacing: -0.01em;
 }
 
 .auth-card-head p {
@@ -334,7 +348,7 @@ svg {
   margin-bottom: 7px;
   color: var(--ink-2);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .field-input {
@@ -369,8 +383,10 @@ svg {
   border-radius: 8px;
   cursor: pointer;
   font-size: 13px;
-  font-weight: 600;
-  transition: background 0.18s ease, color 0.18s ease, transform 0.12s ease;
+  font-weight: 500;
+  transition: background-color 0.15s cubic-bezier(0.22, 1, 0.36, 1),
+    color 0.15s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.12s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .button svg {
@@ -442,8 +458,8 @@ svg {
 .page-heading h1 {
   margin: 0;
   font-size: clamp(24px, 2.6vw, 30px);
-  font-weight: 700;
-  letter-spacing: -0.035em;
+  font-weight: 500;
+  letter-spacing: -0.02em;
   line-height: 1.15;
 }
 
@@ -515,6 +531,37 @@ svg {
   color: var(--ink-3);
 }
 
+.select-all-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  color: var(--ink-2);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.select-all-toggle input {
+  width: 17px;
+  height: 17px;
+  margin: 0;
+  accent-color: var(--blue);
+  cursor: pointer;
+}
+
+.select-all-toggle input:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+.selected-count {
+  flex: none;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
 .segmented {
   display: inline-flex;
   gap: 2px;
@@ -544,9 +591,9 @@ svg {
 
 .segmented button[aria-pressed="true"] {
   background: var(--surface);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
   color: var(--ink);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .course-list {
@@ -561,9 +608,9 @@ svg {
   border-bottom: 1px solid var(--line);
   background: var(--surface-soft);
   color: var(--ink-3);
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
 }
 
 .schedule-head span:last-child {
@@ -629,15 +676,44 @@ svg {
 
 .course-overview {
   display: grid;
-  grid-template-columns: 118px minmax(0, 1fr) auto;
+  grid-template-columns: 24px 118px minmax(0, 1fr) auto;
   align-items: center;
   gap: 14px;
   padding: 9px 16px;
   transition: background 0.18s ease;
 }
 
+.course-select {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  align-self: stretch;
+  cursor: pointer;
+}
+
+.course-select input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--blue);
+  cursor: pointer;
+}
+
+.course-select input:disabled {
+  cursor: not-allowed;
+  opacity: 0.35;
+}
+
+.course-card.is-selected .course-overview {
+  background: var(--blue-soft);
+}
+
 .course-overview:hover {
-  background: #fbfbfc;
+  background: var(--surface-soft);
+}
+
+.course-card.is-selected .course-overview:hover {
+  background: var(--blue-soft);
 }
 
 .course-time {
@@ -650,7 +726,7 @@ svg {
   display: block;
   color: var(--ink);
   font-size: 15px;
-  font-weight: 650;
+  font-weight: 500;
   letter-spacing: -0.01em;
   line-height: 1.3;
   white-space: nowrap;
@@ -1170,6 +1246,108 @@ svg {
   padding: 18px 0;
 }
 
+.progress-sheet {
+  width: min(560px, 100%);
+}
+
+.progress-summary {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 18px;
+  color: var(--ink-2);
+  font-size: 13px;
+}
+
+.progress-summary strong {
+  color: var(--ink);
+  font-size: 17px;
+  font-variant-numeric: tabular-nums;
+}
+
+.progress-summary span {
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.progress-track {
+  height: 8px;
+  overflow: hidden;
+  margin-top: 10px;
+  background: var(--surface-soft);
+  border-radius: 999px;
+}
+
+.progress-track span {
+  display: block;
+  width: 0;
+  height: 100%;
+  background: var(--accent, #0071e3);
+  border-radius: inherit;
+  transition: width 0.25s ease;
+}
+
+.progress-message {
+  min-height: 20px;
+  margin: 10px 0 0;
+  color: var(--ink-2);
+  font-size: 12.5px;
+}
+
+.progress-list {
+  display: grid;
+  gap: 7px;
+  max-height: 280px;
+  overflow: auto;
+  margin: 12px 0 16px;
+  padding: 0;
+  list-style: none;
+}
+
+.progress-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 10px;
+  background: var(--surface-soft);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: var(--ink-2);
+  font-size: 12.5px;
+}
+
+.progress-item strong {
+  overflow: hidden;
+  color: var(--ink);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.progress-item span {
+  flex: none;
+}
+
+.progress-item--running {
+  border-color: #b9d7f8;
+  background: #f2f8ff;
+}
+
+.progress-item--done span {
+  color: #1d7a3a;
+}
+
+.progress-item--failed {
+  border-color: #ffd4d8;
+  background: var(--red-soft);
+}
+
+.progress-item--failed span {
+  color: #8f1423;
+}
+
 .confirm-summary {
   margin: 14px 0 0;
   color: var(--ink-2);
@@ -1259,10 +1437,14 @@ svg {
   counter-reset: help-step;
 }
 
+.help-sheet {
+  border-radius: 16px;
+}
+
 .help-list li {
   display: grid;
   grid-template-columns: 28px minmax(0, 1fr);
-  gap: 10px;
+  gap: 2px 10px;
   align-items: start;
   counter-increment: help-step;
 }
@@ -1271,6 +1453,7 @@ svg {
   display: grid;
   width: 24px;
   height: 24px;
+  grid-row: 1 / span 2;
   place-items: center;
   background: var(--surface-sunken);
   border-radius: 50%;
@@ -1278,6 +1461,12 @@ svg {
   content: counter(help-step);
   font-size: 11px;
   font-weight: 600;
+}
+
+/* b / span 必须留在第 2 列；否则 span 会被自动排进 28px 的序号列，文字逐字换行。 */
+.help-list b,
+.help-list span {
+  grid-column: 2;
 }
 
 .help-list b {
@@ -1392,9 +1581,7 @@ svg {
     display: none;
   }
 
-  .header-help {
-    display: none;
-  }
+  /* 移动端保留「使用说明」入口，避免流程无法自查 */
 
   .brand {
     justify-self: start;
@@ -1439,8 +1626,17 @@ svg {
   }
 
   .course-toolbar {
+    flex-wrap: wrap;
     gap: 10px;
     padding: 10px 12px;
+  }
+
+  .search-control {
+    width: 100%;
+  }
+
+  .selected-count {
+    margin-left: auto;
   }
 
   .schedule-head {
@@ -1457,9 +1653,7 @@ svg {
     padding: 0 8px;
   }
 
-  .segmented button span {
-    display: none;
-  }
+  /* 移动端保留筛选计数，入口与信息都不消失 */
 
   .room-heading {
     padding: 9px 12px 4px;
@@ -1467,7 +1661,7 @@ svg {
 
   .course-overview {
     position: relative;
-    grid-template-columns: 82px minmax(0, 1fr);
+    grid-template-columns: 24px 82px minmax(0, 1fr);
     gap: 10px;
     padding: 9px 12px;
   }
@@ -1576,4 +1770,114 @@ svg {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+@media (max-width: 600px) {
+  .auth-promise h1 {
+    font-size: 24px;
+  }
+
+  .page-heading h1 {
+    font-size: 22px;
+  }
+
+  .auth-card {
+    padding: 18px 16px;
+  }
+
+  .banner {
+    font-size: 12.5px;
+  }
+}
+
+/* ---------- 提交记录 / 数据说明（C1 / C5） ---------- */
+.recent-submissions {
+  margin-top: 18px;
+  padding: 18px 20px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-3, 12px);
+  background: var(--panel);
+}
+.recent-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.recent-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+.recent-note {
+  margin: 0;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+.recent-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 1.65;
+}
+.recent-item:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+.recent-item b {
+  color: var(--ink);
+  font-weight: 600;
+}
+.recent-item span {
+  color: var(--ink-3);
+}
+.recent-copy {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--accent-ink);
+  font: inherit;
+  font-size: 11px;
+  padding: 3px 7px;
+  cursor: pointer;
+}
+.privacy-copy {
+  display: grid;
+  gap: 9px;
+  max-height: 48vh;
+  overflow: auto;
+  padding-right: 2px;
+}
+.privacy-copy p {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 1.72;
+}
+.privacy-copy b {
+  color: var(--ink);
+}
+.privacy-foot {
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-3) !important;
+  font-size: 11.5px !important;
+}
+
+.confirm-warning {
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border-left: 2px solid var(--warn, #a05a00);
+  background: rgba(160, 90, 0, 0.07);
+  color: var(--warn, #a05a00);
+  font-size: 11.5px;
+  line-height: 1.6;
 }

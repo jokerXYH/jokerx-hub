@@ -355,12 +355,15 @@ class BrowserWorker:
         return self.submit(lambda: self._roster_in_thread(token, key), timeout=180)
 
     def submit_attendance(
-            self, token, key, present_ids, notify_parents, absence_reasons=None):
+            self, token, key, present_ids, notify_parents, absence_reasons=None,
+            request_id=None, expected_update_time=None):
         """
         提交指定课程的点名结果。
         :param present_ids: 需要标记为「出勤」的学员学号集合
         :param notify_parents: 是否勾选「给家长发送签到信息」
         :param absence_reasons: 缺勤学号 -> 事假 / 病假 / 旷课
+        :param request_id: 与纯接口模式保持参数兼容；浏览器回退模式不缓存
+        :param expected_update_time: 与纯接口模式保持参数兼容
         """
         return self.submit(
             lambda: self._submit_in_thread(
@@ -371,6 +374,17 @@ class BrowserWorker:
                 dict(absence_reasons or {}),
             ),
             timeout=180)
+
+    def complete_all_present(
+            self, token, key, notify_parents=False, request_id=""):
+        """Playwright 回退模式：读取名单后全部出勤，保持与纯接口模式同接口。"""
+        roster = self.read_roster(token, key)
+        students = roster.get("students") or []
+        present_ids = [str(item.get("id")) for item in students if item.get("id")]
+        if not present_ids:
+            raise AttendanceError("该课程没有学员")
+        return self.submit_attendance(
+            token, key, present_ids, notify_parents, request_id=request_id)
 
     # ---------- 工作线程内部实现 ----------
     def _require_page(self, token):

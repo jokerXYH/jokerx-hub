@@ -4,7 +4,7 @@
 ============================================================
 职责：
 1. 托管本目录前端文件（index.html / app.js / style.css）
-2. 用 Playwright 无头浏览器代理登录校管家，并在服务端维持登录态
+2. 默认用纯接口客户端登录校管家，并在服务端维持登录态（可切换 Playwright 回退）
 3. 读取今日课程、读取学员名单、提交考勤点名
 
 接口一览（均需请求头 X-Session-Token，前端仅保存 token 与用户名，不保存密码）：
@@ -20,6 +20,10 @@
   POST /api/roster   body {"key"} → 打开点名弹窗读取学员名单后关闭（只读）
   POST /api/submit   body {"key","presentIds":[...],"notifyParents":bool}
                      将该课程中学号在 presentIds 内的学员标记为出勤后提交
+  POST /api/batch    body {"keys":[...],"notifyParents":bool}
+                     启动服务端批量考勤任务（仅处理待点名课程）
+  GET  /api/batch/status?jobId=...
+                     查询批量任务进度：已处理/总数、逐课程状态与错误
 
 登录提速（2026-10-17）：
   - 登录成功后浏览器登录态由 attendance.py 落盘（data/session_state.json）；
@@ -35,6 +39,7 @@
 ============================================================
 """
 
+import hashlib
 import json
 import os
 import re
@@ -42,6 +47,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 import webbrowser
 from datetime import date, timedelta
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -55,6 +61,7 @@ from attendance import (
     SessionExpired,
 )
 from attendance_api import (
+    ApiConflict,
     ApiError,
     ApiLoginFailed,
     ApiSessionExpired,
@@ -102,6 +109,11 @@ LOGIN_LOCK_SECONDS = 300
 # 会话闲置过期时间（服务端重启会清空全部会话）
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+
+# 批量考勤任务：服务端顺序处理课程，前端轮询进度。
+BATCH_MAX_COURSES = 50
+BATCH_JOB_TTL_SECONDS = 30 * 60
+BATCH_JOB_MAX = 40
 
 
 def normalize_absence_reasons(value):
@@ -188,21 +200,41 @@ class SessionRegistry:
         self._tokens_file = tokens_file if tokens_file is not None else KNOWN_TOKENS_FILE
         self._known = self._load_known()
 
-    # ---------- 免密名单（持久化，登录过即记住） ----------
+    # ---------- 免密名单（持久化，登录过即记住；文件里只存 SHA-256 哈希） ----------
+
+    KNOWN_TOKENS_VERSION = 3
+
+    @staticmethod
+    def _token_hash(token):
+        """设备 token 只以 SHA-256 落盘：文件泄露也拿不到可用 token。"""
+        return hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+
     def _load_known(self):
+        """只接受已绑定账号的哈希；旧未绑定凭证无法确定归属，须重新登录。"""
         try:
             raw = json.loads(self._tokens_file.read_text(encoding="utf-8"))
-            tokens = raw.get("tokens") or []
-            return [str(t) for t in tokens if is_valid_token(str(t))]
         except (OSError, ValueError):
-            return []
+            return {}
+        if isinstance(raw, dict) and raw.get("version") == self.KNOWN_TOKENS_VERSION:
+            tokens = raw.get("tokens") or {}
+            if isinstance(tokens, dict):
+                return {hashed: username.strip() for hashed, username in tokens.items()
+                        if re.fullmatch(r"[a-f0-9]{64}", hashed)
+                        and isinstance(username, str) and username.strip()}
+            return {}
+        self._known = {}
+        self._save_known()
+        return {}
 
     def _save_known(self):
         """写盘失败只影响下次的免密体验，不影响本次登录（静默）。"""
         try:
             self._tokens_file.parent.mkdir(parents=True, exist_ok=True)
             self._tokens_file.write_text(
-                json.dumps({"tokens": self._known[-KNOWN_TOKENS_MAX:]}, ensure_ascii=False),
+                json.dumps({
+                    "version": self.KNOWN_TOKENS_VERSION,
+                    "tokens": dict(list(self._known.items())[-KNOWN_TOKENS_MAX:]),
+                }, ensure_ascii=False),
                 encoding="utf-8")
         except OSError:
             pass
@@ -211,23 +243,35 @@ class SessionRegistry:
         """登录成功：记住该设备，允许其之后免密恢复。"""
         if not is_valid_token(token):
             return
+        username = str(self.worker.username_of(token) or "").strip()
+        if not username:
+            return
+        entry = self._token_hash(token)
         with self._lock:
-            if token in self._known:
-                self._known.remove(token)   # 重复登录：移到队尾（最近使用优先保留）
-            self._known.append(token)
+            self._known.pop(entry, None)
+            self._known[entry] = username
             self._save_known()
 
     def forget(self, token):
         """注销：撤掉该设备的免密恢复资格（下次打开须重新登录）。"""
+        if not is_valid_token(token):
+            return
+        entry = self._token_hash(token)
         with self._lock:
-            if token in self._known:
-                self._known.remove(token)
+            if entry in self._known:
+                self._known.pop(entry)
                 self._save_known()
 
     def is_known(self, token):
         """该设备是否曾在本服务器登录过。"""
+        return bool(self.bound_username(token))
+
+    def bound_username(self, token):
+        """只返回服务端在成功登录后记录的账号，不采信恢复请求的账号。"""
+        if not is_valid_token(token):
+            return ""
         with self._lock:
-            return token in self._known
+            return self._known.get(self._token_hash(token), "")
 
     def username(self, token):
         """返回用户名；未登录返回空串。"""
@@ -310,6 +354,167 @@ WORKER = None            # 在 main() 中按配置初始化
 SESSIONS = None
 SAVED_ACCOUNT = None     # config.json 预存账号（一键登录用），main() 中加载
 LOGIN_LIMITER = LoginAttemptLimiter()
+
+
+class BatchJob:
+    """一次批量考勤任务的进度快照。所有字段读写都在 lock 内完成。"""
+
+    def __init__(self, token, username, courses, notify_parents):
+        self.id = uuid.uuid4().hex
+        self.token = token
+        self.username = username
+        self.notify_parents = bool(notify_parents)
+        self.created_at = time.time()
+        self.finished_at = 0
+        self.state = "running"
+        self.message = "正在准备课程…"
+        self._lock = threading.RLock()
+        self.items = [
+            {
+                "key": str(course.get("key") or ""),
+                "label": str(
+                    course.get("classCode") or course.get("courseName") or "未命名课程"),
+                "total": int(course.get("total") or 0),
+                "state": "queued",
+                "message": "等待处理",
+                "changed": 0,
+            }
+            for course in courses
+        ]
+
+    def set_running(self, index):
+        with self._lock:
+            item = self.items[index]
+            item["state"] = "running"
+            item["message"] = "正在读取名单"
+            self.message = f"正在处理：{item['label']}"
+
+    def set_result(self, index, result):
+        with self._lock:
+            item = self.items[index]
+            item["state"] = "pending" if (result or {}).get("verified") is False else "done"
+            item["changed"] = int((result or {}).get("changed") or 0)
+            if item["state"] == "pending":
+                item["message"] = "提交待确认，请刷新课程核实"
+            elif (result or {}).get("unchanged"):
+                item["message"] = "已是最新，无需重复提交"
+            else:
+                item["message"] = "已提交"
+
+    def set_failed(self, index, message):
+        with self._lock:
+            item = self.items[index]
+            item["state"] = "failed"
+            item["message"] = message or "处理失败"
+
+    def fail_remaining(self, start_index, message):
+        with self._lock:
+            for index in range(start_index, len(self.items)):
+                if self.items[index]["state"] in ("queued", "running"):
+                    self.items[index]["state"] = "failed"
+                    self.items[index]["message"] = message
+
+    def finish(self):
+        with self._lock:
+            failed = sum(1 for item in self.items if item["state"] == "failed")
+            done = sum(1 for item in self.items if item["state"] == "done")
+            pending = sum(1 for item in self.items if item["state"] == "pending")
+            self.state = "done"
+            self.finished_at = time.time()
+            self.message = (
+                "全部完成，共 %d 门课程" % done
+                if failed == 0
+                else "完成 %d 门，失败 %d 门" % (done, failed)
+            )
+            if pending:
+                self.message = "完成 %d 门，失败 %d 门，待确认 %d 门；请刷新课程核实" % (done, failed, pending)
+
+    def is_running(self):
+        with self._lock:
+            return self.state == "running"
+
+    def snapshot(self):
+        with self._lock:
+            items = [dict(item) for item in self.items]
+            total = len(items)
+            done = sum(1 for item in items if item["state"] == "done")
+            failed = sum(1 for item in items if item["state"] == "failed")
+            pending = sum(1 for item in items if item["state"] == "pending")
+            processed = done + failed + pending
+            return {
+                "jobId": self.id,
+                "state": self.state,
+                "done": self.state == "done",
+                "total": total,
+                "processed": processed,
+                "succeeded": done,
+                "failed": failed,
+                "pending": pending,
+                "percent": round(processed * 100 / total) if total else 100,
+                "message": self.message,
+                "items": items,
+            }
+
+
+BATCH_JOBS = {}
+BATCH_JOBS_LOCK = threading.Lock()
+
+
+def _prune_batch_jobs(now=None):
+    current = time.time() if now is None else now
+    with BATCH_JOBS_LOCK:
+        dead = [
+            job_id for job_id, job in BATCH_JOBS.items()
+            if job.finished_at and current - job.finished_at > BATCH_JOB_TTL_SECONDS
+        ]
+        for job_id in dead:
+            BATCH_JOBS.pop(job_id, None)
+        while len(BATCH_JOBS) > BATCH_JOB_MAX:
+            oldest = min(
+                BATCH_JOBS,
+                key=lambda job_id: BATCH_JOBS[job_id].created_at,
+            )
+            BATCH_JOBS.pop(oldest, None)
+
+
+def _active_batch_for_token(token):
+    with BATCH_JOBS_LOCK:
+        for job in BATCH_JOBS.values():
+            if job.token == token and job.is_running():
+                return job
+    return None
+
+
+def _run_batch_job(job):
+    """后台线程：按顺序完成课程考勤，并把每门课的结果写回 job。"""
+    try:
+        for index, item in enumerate(job.items):
+            job.set_running(index)
+            try:
+                result = WORKER.complete_all_present(
+                    job.token,
+                    item["key"],
+                    job.notify_parents,
+                    request_id=f"batch-{job.id}-{item['key']}"[:128],
+                )
+                job.set_result(index, result)
+            except (SessionExpired, ApiSessionExpired) as error:
+                message = str(error) or "登录状态已失效，请重新登录"
+                job.set_failed(index, message)
+                job.fail_remaining(index + 1, message)
+                break
+            except (LoginFailed, ApiLoginFailed) as error:
+                message = str(error) or "登录失败"
+                job.set_failed(index, message)
+                job.fail_remaining(index + 1, message)
+                break
+            except (AttendanceError, ApiError) as error:
+                job.set_failed(index, str(error) or "提交失败")
+            except Exception as error:  # noqa: BLE001 单门课异常不拖垮整批
+                sys.stderr.write("[一键考勤] 批量任务异常: %s\n" % error)
+                job.set_failed(index, "操作失败，请稍后重试")
+    finally:
+        job.finish()
 
 
 class ApiHandler(SimpleHTTPRequestHandler):
@@ -416,6 +621,8 @@ class ApiHandler(SimpleHTTPRequestHandler):
             return False, ("session", str(error))
         except (LoginFailed, ApiLoginFailed) as error:
             return False, ("login", str(error))
+        except ApiConflict as error:
+            return False, ("conflict", str(error))
         except (AttendanceError, ApiError) as error:
             # 业务错误：消息可直接展示
             return False, ("business", str(error))
@@ -475,6 +682,8 @@ class ApiHandler(SimpleHTTPRequestHandler):
             self._handle_courses()
         elif path == "/api/schedule":
             self._handle_schedule(urllib.parse.urlsplit(self.path).query)
+        elif path == "/api/batch/status":
+            self._handle_batch_status(urllib.parse.urlsplit(self.path).query)
         else:
             super().do_GET()
 
@@ -495,6 +704,8 @@ class ApiHandler(SimpleHTTPRequestHandler):
             self._handle_roster()
         elif self.path == "/api/submit":
             self._handle_submit()
+        elif self.path == "/api/batch":
+            self._handle_batch_start()
         else:
             self._send_json(404, {"error": "接口不存在"})
 
@@ -547,10 +758,10 @@ class ApiHandler(SimpleHTTPRequestHandler):
 
     def _handle_restore_login(self, token, body):
         """免密恢复：仅限曾在本服务器登录过的设备（token 在名单内）。"""
-        if not SESSIONS.is_known(token):
+        username = SESSIONS.bound_username(token)
+        if not username:
             self._send_json(403, {"error": "此设备未登录过，请手动登录"})
             return
-        username = str(body.get("username") or "").strip()
         ok, result = self._run_worker(token, lambda: WORKER.restore(token, username))
         if not ok:
             kind, message = result
@@ -650,9 +861,11 @@ class ApiHandler(SimpleHTTPRequestHandler):
         if not body or not body.get("key"):
             self._send_json(400, {"error": "缺少课程标识"})
             return
-        # 出勤名单：仅接受字符串学号，避免异常类型进入浏览器脚本
-        present_ids = [str(x) for x in (body.get("presentIds") or [])]
+        # 出勤名单：仅接受字符串学号；去重并排序，保证同一输入得到相同规范顺序。
+        present_ids = sorted({str(x) for x in (body.get("presentIds") or [])})
         notify = bool(body.get("notifyParents"))
+        request_id = str(body.get("clientRequestId") or "").strip()
+        expected_update_time = str(body.get("expectedUpdateTime") or "").strip()
         try:
             absence_reasons = normalize_absence_reasons(body.get("absenceReasons"))
         except ValueError as error:
@@ -661,11 +874,98 @@ class ApiHandler(SimpleHTTPRequestHandler):
         ok, result = self._run_worker(
             token,
             lambda: WORKER.submit_attendance(
-                token, body["key"], present_ids, notify, absence_reasons))
+                token, body["key"], present_ids, notify, absence_reasons,
+                request_id=request_id,
+                expected_update_time=expected_update_time))
         if not ok:
             self._send_error_tuple(result)
             return
         self._send_json(200, result)
+
+    def _handle_batch_start(self):
+        """启动服务端批量考勤任务；同一设备同时只允许一个运行中的任务。"""
+        token = self._require_login()
+        if token is None:
+            return
+        body = self._read_json_body() or {}
+        if not isinstance(body, dict):
+            body = {}
+        raw_keys = body.get("keys")
+        if not isinstance(raw_keys, list) or not raw_keys:
+            self._send_json(400, {"error": "请选择要考勤的课程"})
+            return
+        if len(raw_keys) > BATCH_MAX_COURSES:
+            self._send_json(400, {"error": "一次最多处理 %d 门课程" % BATCH_MAX_COURSES})
+            return
+        keys = []
+        for value in raw_keys:
+            key = str(value or "").strip()
+            if key and key not in keys:
+                keys.append(key)
+        if not keys:
+            self._send_json(400, {"error": "请选择要考勤的课程"})
+            return
+        if _active_batch_for_token(token):
+            self._send_json(409, {"error": "已有考勤任务正在进行，请等待完成"})
+            return
+
+        ok, result = self._run_worker(token, lambda: WORKER.list_courses(token))
+        if not ok:
+            self._send_error_tuple(result)
+            return
+        by_key = {str(course.get("key")): course for course in result or []}
+        courses = []
+        for key in keys:
+            course = by_key.get(key)
+            if not course:
+                self._send_json(400, {"error": "课程已更新，请刷新后重试"})
+                return
+            if course.get("done"):
+                self._send_json(400, {"error": "课程「%s」已经考勤" % (
+                    course.get("classCode") or course.get("courseName") or "未命名课程")})
+                return
+            if not int(course.get("total") or 0):
+                self._send_json(400, {"error": "课程「%s」没有学员" % (
+                    course.get("classCode") or course.get("courseName") or "未命名课程")})
+                return
+            courses.append(course)
+
+        job = BatchJob(
+            token,
+            SESSIONS.username(token) or "",
+            courses,
+            bool(body.get("notifyParents")),
+        )
+        _prune_batch_jobs()
+        with BATCH_JOBS_LOCK:
+            conflict = any(
+                existing.token == token and existing.is_running()
+                for existing in BATCH_JOBS.values()
+            )
+            if not conflict:
+                BATCH_JOBS[job.id] = job
+        if conflict:
+            self._send_json(409, {"error": "已有考勤任务正在进行，请等待完成"})
+            return
+        thread = threading.Thread(
+            target=_run_batch_job, args=(job,), name="attendance-batch", daemon=True)
+        thread.start()
+        self._send_json(202, job.snapshot())
+
+    def _handle_batch_status(self, query):
+        """查询批量任务进度；只能查看本设备发起的任务。"""
+        token = self._require_login()
+        if token is None:
+            return
+        params = urllib.parse.parse_qs(query or "")
+        job_id = (params.get("jobId") or [""])[0].strip()
+        _prune_batch_jobs()
+        with BATCH_JOBS_LOCK:
+            job = BATCH_JOBS.get(job_id)
+        if job is None or job.token != token:
+            self._send_json(404, {"error": "考勤任务不存在或已过期"})
+            return
+        self._send_json(200, job.snapshot())
 
     def _send_error_tuple(self, result):
         """把 (种类, 消息) 映射为合适的 HTTP 状态码。"""
@@ -674,6 +974,8 @@ class ApiHandler(SimpleHTTPRequestHandler):
             self._send_json(401, {"error": message})
         elif kind == "login":
             self._send_json(401, {"error": message})
+        elif kind == "conflict":
+            self._send_json(409, {"error": message})
         elif kind == "business":
             self._send_json(400, {"error": message})
         else:

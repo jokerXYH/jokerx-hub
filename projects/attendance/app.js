@@ -12,6 +12,8 @@ const API_TIMEOUTS = {
   courses: 90000,
   roster: 90000,
   submit: 180000,
+  batchStart: 45000,
+  batchStatus: 15000,
   logout: 30000,
 };
 const AUTH_STORAGE_KEY = 'attendance_auth';
@@ -42,6 +44,10 @@ const state = {
   confirmLabel: '确认提交',
   confirmBusy: false,
   confirmReturnFocus: null,
+  batchJobId: null,
+  batchTimer: null,
+  batchPollFailures: 0,
+  selectedKeys: new Set(),
 };
 
 let rosterRequestSeq = 0;
@@ -99,6 +105,28 @@ function currentToken() {
   return token;
 }
 
+/** 只接受本站点名页作为登录后的回跳目标。 */
+function parseLoginReturnTo() {
+  const raw = new URLSearchParams(window.location.search).get('returnTo');
+  if (!raw) return '';
+  try {
+    const url = new URL(raw, window.location.origin);
+    if (url.origin !== window.location.origin) return '';
+    if (!url.pathname.endsWith('/projects/sign-in-generator/rollcall.html')) return '';
+    return url.pathname + url.search + url.hash;
+  } catch (error) {
+    return '';
+  }
+}
+
+const LOGIN_RETURN_TO = parseLoginReturnTo();
+
+function redirectAfterLogin() {
+  if (!LOGIN_RETURN_TO) return false;
+  window.location.replace(LOGIN_RETURN_TO);
+  return true;
+}
+
 async function api(method, path, body = null, timeout = API_TIMEOUTS.status) {
   const options = {
     method,
@@ -151,6 +179,91 @@ function showToast(message, isError = false) {
   showToast.timer = setTimeout(() => {
     toast.hidden = true;
   }, 3200);
+}
+
+/* --------------------------- 提交记录 / 数据说明（C1 / C5） --------------------------- */
+
+const SUBMISSION_KEY = 'jx_attendance_submissions';
+
+function loadSubmissions() {
+  try {
+    const rows = JSON.parse(localStorage.getItem(SUBMISSION_KEY) || '[]');
+    return Array.isArray(rows) ? rows.filter((row) => row && row.at) : [];
+  } catch (error) {
+    return [];
+  }
+}
+
+function recordSubmission(entry) {
+  try {
+    const rows = loadSubmissions();
+    rows.unshift(Object.assign({ at: Date.now() }, entry || {}));
+    localStorage.setItem(SUBMISSION_KEY, JSON.stringify(rows.slice(0, 10)));
+  } catch (error) {
+    // 存储失败不影响提交结果
+  }
+  renderRecentSubmissions();
+}
+
+function submissionText(entry) {
+  const when = new Date(entry.at);
+  const stamp = `${when.getMonth() + 1}月${when.getDate()}日 ${String(when.getHours()).padStart(2, '0')}:${String(when.getMinutes()).padStart(2, '0')}`;
+  const parts = [stamp, entry.label || '考勤'];
+  if (entry.kind === 'batch') {
+    parts.push(`完成 ${entry.succeeded || 0} 门${entry.failed ? `，失败 ${entry.failed} 门` : ''}`);
+  } else if (entry.present != null) {
+    parts.push(`出勤 ${entry.present} 人，缺勤 ${entry.absent || 0} 人`);
+  }
+  if (entry.unmatched) parts.push(`名单外 ${entry.unmatched} 人`);
+  parts.push('提交后不可撤回');
+  return parts.join(' · ');
+}
+
+function renderRecentSubmissions() {
+  const panel = document.getElementById('recentSubmissions');
+  const list = document.getElementById('recentSubmissionList');
+  if (!panel || !list) return;
+  const rows = loadSubmissions();
+  panel.hidden = rows.length === 0;
+  list.innerHTML = rows.map((entry, index) => `
+    <div class="recent-item">
+      <div><b>${escapeHtml(entry.label || '考勤')}</b><br><span>${escapeHtml(submissionText(entry))}</span></div>
+      <button class="recent-copy" type="button" data-copy-submission="${index}">复制摘要</button>
+    </div>`).join('');
+}
+
+function copySubmission(index) {
+  const entry = loadSubmissions()[index];
+  if (!entry) return;
+  const text = submissionText(entry);
+  const done = () => showToast('已复制提交摘要，可粘贴到班级记录');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => showToast('复制失败，请手动选择文本', true));
+    return;
+  }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.appendChild(area);
+  area.select();
+  const ok = document.execCommand('copy');
+  area.remove();
+  showToast(ok ? '已复制提交摘要，可粘贴到班级记录' : '复制失败，请手动选择文本', !ok);
+}
+
+function openPrivacy() {
+  document.getElementById('privacyDialog').hidden = false;
+  document.body.style.overflow = 'hidden';
+  document.querySelector('#privacyDialog button[data-action="close-privacy"]')?.focus();
+}
+
+function closePrivacy() {
+  const dialog = document.getElementById('privacyDialog');
+  if (!dialog || dialog.hidden) return;
+  dialog.hidden = true;
+  document.body.style.overflow = '';
+  document.getElementById('privacyBtn')?.focus();
 }
 
 function showBatchFailures(failures, notify) {
@@ -220,13 +333,36 @@ function statusOf(course) {
     return { label: '无学员', className: 'status-pill--empty' };
   }
   if (course.done) {
-    return { label: '已点名', className: 'status-pill--done' };
+    return { label: '已经考勤', className: 'status-pill--done' };
+  }
+  if (course.pendingVerification) {
+    return { label: '提交待确认', className: 'status-pill--pending' };
   }
   return { label: '待点名', className: 'status-pill--pending' };
 }
 
 function isPending(course) {
-  return Number(course.total) > 0 && !course.done;
+  return Number(course.total) > 0 && !course.done && !course.pendingVerification;
+}
+
+function selectableCourses() {
+  return state.courses.filter(isPending);
+}
+
+function selectedCourses() {
+  return selectableCourses().filter((course) => state.selectedKeys.has(course.key));
+}
+
+function syncSelection() {
+  const valid = new Set(selectableCourses().map((course) => course.key));
+  Array.from(state.selectedKeys).forEach((key) => {
+    if (!valid.has(key)) state.selectedKeys.delete(key);
+  });
+}
+
+function setAllSelected(checked) {
+  state.selectedKeys = new Set(checked ? selectableCourses().map((course) => course.key) : []);
+  renderCourses();
 }
 
 /* --------------------------- 登录 --------------------------- */
@@ -247,6 +383,7 @@ async function handleLogin(event) {
   try {
     await api('POST', '/login', { username, password }, API_TIMEOUTS.login);
     saveAuth(currentToken(), username);
+    if (redirectAfterLogin()) return;
     document.getElementById('passwordInput').value = '';
     showView(true, username);
     await loadCourses();
@@ -298,6 +435,7 @@ async function tryRestoreLogin(username) {
   try {
     await api('POST', '/login', { mode: 'restore', username }, API_TIMEOUTS.login);
     saveAuth(currentToken(), username);
+    if (redirectAfterLogin()) return true;
     showView(true, username);
     await loadCourses({ skeleton: true });
     return true;
@@ -318,6 +456,7 @@ async function handleQuickLogin() {
     const data = await api('POST', '/login', { mode: 'saved' }, API_TIMEOUTS.login);
     const username = data.username || state.savedUser;
     saveAuth(currentToken(), username);
+    if (redirectAfterLogin()) return;
     showView(true, username);
     await loadCourses({ skeleton: true });
   } catch (error) {
@@ -345,7 +484,16 @@ async function loadCourses({ skeleton = false } = {}) {
   if (skeleton) renderCourseSkeleton();
   try {
     const data = await api('GET', '/courses', null, API_TIMEOUTS.courses);
-    state.courses = Array.isArray(data.courses) ? data.courses : [];
+    rosterRequestSeq += 1;
+    state.rosters.clear();
+    state.expandedKey = null;
+    const unconfirmed = new Set(state.courses
+      .filter((course) => course.pendingVerification).map((course) => course.key));
+    state.courses = (Array.isArray(data.courses) ? data.courses : []).map((course) => (
+      unconfirmed.has(course.key) && !course.done
+        ? { ...course, pendingVerification: true }
+        : course
+    ));
     clearBatchFailures();
     if (!state.courses.some((course) => course.key === state.expandedKey)) {
       state.expandedKey = null;
@@ -389,14 +537,28 @@ function renderFilterCounts() {
     button.setAttribute('aria-pressed', String(button.dataset.filter === state.courseFilter));
   });
 
+  const selected = selectedCourses();
+  const selectAll = document.getElementById('selectAllCourses');
+  const selectable = selectableCourses();
+  if (selectAll) {
+    selectAll.disabled = selectable.length === 0;
+    selectAll.checked = selectable.length > 0 && selected.length === selectable.length;
+    selectAll.indeterminate = selected.length > 0 && selected.length < selectable.length;
+  }
+  const selectedCount = document.getElementById('selectedCount');
+  if (selectedCount) {
+    selectedCount.textContent = `已选 ${selected.length} 门`;
+  }
+
   const batchButton = document.getElementById('batchPresentBtn');
-  batchButton.disabled = counts.pending === 0;
-  batchButton.querySelector('span').textContent = counts.pending
-    ? `批量全勤 · ${counts.pending} 门`
-    : '今日均已点名';
+  batchButton.disabled = selected.length === 0;
+  batchButton.querySelector('span').textContent = selected.length
+    ? `一键考勤 · 已选 ${selected.length} 门`
+    : '请选择课程';
 }
 
 function renderCourses() {
+  syncSelection();
   renderFilterCounts();
   const list = document.getElementById('courseList');
   const info = document.getElementById('courseInfo');
@@ -449,10 +611,17 @@ function buildCourseCard(course) {
   const attendanceText = course.total
     ? `${Number(course.signed) || 0}/${Number(course.total)} 人`
     : '暂无应到人员';
+  const selectable = isPending(course);
+  const selected = state.selectedKeys.has(course.key);
 
   return `
-    <article class="course-card" data-course-card data-course-index="${index}">
+    <article class="course-card${selected ? ' is-selected' : ''}" data-course-card data-course-index="${index}">
       <div class="course-overview">
+        <label class="course-select" title="${selectable ? '选择本课程参与考勤' : '已经考勤或没有学员，无需选择'}">
+          <input type="checkbox" data-action="select-course" data-course-index="${index}"
+            ${selected ? 'checked' : ''} ${selectable ? '' : 'disabled'}
+            aria-label="选择 ${escapeHtml(course.courseName || course.classCode || '课程')}">
+        </label>
         <div class="course-time">
           <strong>${escapeHtml(time.time)}</strong>
           <span>${escapeHtml(time.duration || '今日课程')}</span>
@@ -515,7 +684,7 @@ function renderRosterPanel(course, courseIndex, rosterId) {
   const courseName = meta['课程名称'] || course.courseName || '';
   const time = meta['上课时间'] || course.time || '';
   const teacher = meta['任课老师'] || course.teacher || '';
-  const readOnly = Boolean(roster.readOnly || course.done);
+  const readOnly = Boolean(roster.readOnly || course.done || course.pendingVerification);
   const reasonNames = getRosterReasons(roster);
   const studentsHtml = roster.students
     .map((student, studentIndex) => (
@@ -561,7 +730,7 @@ function renderRosterPanel(course, courseIndex, rosterId) {
       </div>
       ${readOnly ? `
         <div class="roster-footer-actions">
-          <span class="readonly-note">已提交，仅查看</span>
+          <span class="readonly-note">${course.pendingVerification ? '提交待确认，请刷新课程核实' : '已经考勤，仅查看'}</span>
           <button class="button button--quiet" type="button" data-action="toggle-roster"
             data-course-index="${courseIndex}">关闭名单</button>
         </div>` : `
@@ -811,6 +980,7 @@ function buildRosterConfirm(course) {
       <div class="confirm-stat"><span>缺勤</span><strong>${absent.length} 人</strong></div>
     </div>
     ${absent.length ? `<ul class="confirm-list">${absentList}</ul>` : ''}
+    <p class="confirm-warning">提交后不可撤回；如需更正，请到校管家处理。</p>
     <label class="notify-toggle confirm-notify">
       <input type="checkbox" id="confirmNotify" ${state.notifyParents ? 'checked' : ''}>
       <span>提交后给家长发送签到信息</span>
@@ -868,6 +1038,179 @@ function closeHelp() {
   document.getElementById('helpBtn')?.focus();
 }
 
+function progressStatusLabel(item) {
+  if (item.state === 'done') return '已完成';
+  if (item.state === 'pending') return '待确认';
+  if (item.state === 'failed') return '失败';
+  if (item.state === 'running') return '进行中';
+  return '等待';
+}
+
+function renderProgress(job) {
+  const total = Number(job.total) || 0;
+  const processed = Number(job.processed) || 0;
+  const percent = Math.max(0, Math.min(100, Number(job.percent) || 0));
+  document.getElementById('progressCount').textContent = `${processed}/${total} 门`;
+  document.getElementById('progressPercent').textContent = `${percent}%`;
+  const track = document.getElementById('progressTrack');
+  track.setAttribute('aria-valuenow', String(percent));
+  document.getElementById('progressBar').style.width = `${percent}%`;
+  document.getElementById('progressMessage').textContent = job.message || '正在处理…';
+  const list = document.getElementById('progressList');
+  list.innerHTML = (job.items || []).map((item) => {
+    let detail = progressStatusLabel(item);
+    if (item.state === 'done' && item.message) detail = item.message;
+    if (item.state === 'pending' && item.message) detail = item.message;
+    if (item.state === 'failed' && item.message) detail = `失败 · ${item.message}`;
+    return `
+    <li class="progress-item progress-item--${escapeHtml(item.state || 'queued')}">
+      <strong>${escapeHtml(item.label || '未命名课程')}</strong>
+      <span>${escapeHtml(detail)}</span>
+    </li>`;
+  }).join('');
+}
+
+function setProgressFinished(job) {
+  const button = document.getElementById('progressDoneBtn');
+  const closeButton = document.getElementById('progressCloseBtn');
+  document.getElementById('progressTitle').textContent = job.pending
+    ? '批量处理结束，有待确认项'
+    : job.failed
+    ? '考勤完成，有失败项'
+    : '考勤完成';
+  button.disabled = false;
+  button.textContent = job.pending ? '关闭并刷新核实' : job.failed ? '关闭并查看失败项' : '完成';
+  closeButton.disabled = false;
+  button.focus();
+}
+
+function closeProgress() {
+  const dialog = document.getElementById('progressDialog');
+  if (!dialog || dialog.hidden) return;
+  if (!document.getElementById('progressDoneBtn').disabled) {
+    dialog.hidden = true;
+    document.body.style.overflow = '';
+    state.batchJobId = null;
+    if (state.batchTimer) {
+      clearTimeout(state.batchTimer);
+      state.batchTimer = null;
+    }
+    document.getElementById('batchPresentBtn')?.focus();
+  }
+}
+
+function openBatchProgress(started, courses, notify) {
+  state.batchJobId = started.jobId;
+  state.batchPollFailures = 0;
+  renderProgress(started);
+  const dialog = document.getElementById('progressDialog');
+  document.getElementById('progressTitle').textContent = '正在完成考勤';
+  dialog.hidden = false;
+  document.body.style.overflow = 'hidden';
+  document.getElementById('progressDoneBtn').disabled = true;
+  document.getElementById('progressDoneBtn').textContent = '正在处理…';
+  document.getElementById('progressCloseBtn').disabled = true;
+  state.confirmReturnFocus = document.getElementById('batchPresentBtn');
+  pollBatchJob(started.jobId, courses, notify);
+}
+
+async function handleBatchFinished(job, courses, notify) {
+  (job.items || []).filter((item) => item.state === 'pending').forEach((item) => {
+    const course = state.courses.find((entry) => entry.key === item.key);
+    if (course) course.pendingVerification = true;
+    state.selectedKeys.delete(item.key);
+  });
+  const failures = (job.items || [])
+    .filter((item) => item.state === 'failed')
+    .map((item) => ({
+      course: courses.find((course) => course.key === item.key) || {
+        key: item.key,
+        classCode: item.label,
+        total: item.total,
+      },
+      message: item.message || '处理失败',
+    }));
+  await loadCourses();
+  if (failures.length) {
+    showBatchFailures(failures, notify);
+  } else {
+    clearBatchFailures();
+  }
+  const summary = job.pending
+    ? `完成 ${job.succeeded || 0} 门，失败 ${job.failed || 0} 门，待确认 ${job.pending} 门，请刷新课程核实`
+    : job.failed
+    ? `完成 ${job.succeeded} 门，失败 ${job.failed} 门`
+    : `已完成 ${job.succeeded} 门课程的考勤`;
+  const doneLabels = (job.items || [])
+    .filter((item) => item.state === 'done')
+    .map((item) => item.label)
+    .filter(Boolean);
+  if (job.succeeded || job.failed) {
+    recordSubmission({
+      kind: 'batch',
+      label: doneLabels.length ? doneLabels.join('、').slice(0, 80) : '批量考勤',
+      succeeded: job.succeeded || 0,
+      failed: job.failed || 0,
+    });
+  }
+  showToast(summary + (job.pending ? '' : '。提交后不可撤回，如需更正请到校管家处理'), Boolean(job.failed || job.pending));
+}
+
+async function pollBatchJob(jobId, courses, notify) {
+  if (state.batchJobId !== jobId) return;
+  try {
+    const job = await api(
+      'GET',
+      `/batch/status?jobId=${encodeURIComponent(jobId)}`,
+      null,
+      API_TIMEOUTS.batchStatus,
+    );
+    if (state.batchJobId !== jobId) return;
+    state.batchPollFailures = 0;
+    renderProgress(job);
+    if (job.done) {
+      state.batchJobId = null;
+      setProgressFinished(job);
+      await handleBatchFinished(job, courses, notify);
+      return;
+    }
+    state.batchTimer = setTimeout(
+      () => pollBatchJob(jobId, courses, notify),
+      550,
+    );
+  } catch (error) {
+    if (state.batchJobId !== jobId) return;
+    if (isSessionError(error)) {
+      state.batchJobId = null;
+      document.getElementById('progressMessage').textContent = '登录状态已过期，请重新登录';
+      setProgressFinished({ failed: 1 });
+      handleSessionExpiry();
+      return;
+    }
+    state.batchPollFailures += 1;
+    if (state.batchPollFailures >= 3) {
+      state.batchJobId = null;
+      document.getElementById('progressMessage').textContent =
+        `进度查询失败：${error.message}。任务可能仍在后台执行，请稍后刷新课程。`;
+      setProgressFinished({ failed: 1 });
+      showToast('进度查询失败，请稍后刷新课程', true);
+      return;
+    }
+    state.batchTimer = setTimeout(
+      () => pollBatchJob(jobId, courses, notify),
+      1200,
+    );
+  }
+}
+
+async function startBatch(courses, notify) {
+  const started = await api('POST', '/batch', {
+    keys: courses.map((course) => course.key),
+    notifyParents: Boolean(notify),
+  }, API_TIMEOUTS.batchStart);
+  return { batch: started, courses, notify: Boolean(notify) };
+}
+
 async function runConfirmAction() {
   if (!state.confirmAction) return;
   const button = document.getElementById('confirmSubmitBtn');
@@ -878,10 +1221,15 @@ async function runConfirmAction() {
   setInlineError('confirmError', '');
   try {
     const result = await state.confirmAction();
-    const message = typeof result === 'string' ? result : result?.message;
-    const isError = typeof result === 'object' && Boolean(result?.isError);
     state.confirmBusy = false;
     state.actionBusy = false;
+    if (result && result.batch) {
+      closeConfirm();
+      openBatchProgress(result.batch, result.courses || [], result.notify);
+      return;
+    }
+    const message = typeof result === 'string' ? result : result?.message;
+    const isError = typeof result === 'object' && Boolean(result?.isError);
     closeConfirm();
     showToast(message || '操作已完成', isError);
   } catch (error) {
@@ -898,11 +1246,19 @@ async function runConfirmAction() {
   }
 }
 
+let requestSeq = 0;
+
+/** 生成请求标识：同一操作重试由调用方复用；这里每次新提交生成一个，业务结果由服务端幂等/无变化判断保证。 */
+function newRequestId(prefix) {
+  requestSeq += 1;
+  return `${prefix}-${Date.now()}-${requestSeq}`;
+}
+
 function submitRoster(courseIndex) {
   const course = state.courses[courseIndex];
   const roster = getRoster(course.key);
-  if (!roster || roster.readOnly || course.done) {
-    showToast('该课程已点名，名单为只读状态', true);
+  if (!roster || roster.readOnly || course.done || course.pendingVerification) {
+    showToast('该课程已经考勤，名单为只读状态', true);
     return;
   }
   const missingReason = roster.students.filter(
@@ -926,49 +1282,39 @@ function submitRoster(courseIndex) {
       roster.students.forEach((student) => {
         if (!student.present) absenceReasons[student.id] = student.reason;
       });
-      await api('POST', '/submit', {
+      const result = await api('POST', '/submit', {
         key: course.key,
         presentIds,
         absenceReasons,
         notifyParents: state.notifyParents,
+        clientRequestId: newRequestId(`roster-${course.key}`),
+        expectedUpdateTime: (roster.meta && roster.meta.updateTime) || '',
       }, API_TIMEOUTS.submit);
+      if (result.verified === false) {
+        course.pendingVerification = true;
+        course.status = '提交待确认';
+        state.selectedKeys.delete(course.key);
+        renderCourses();
+        return '提交待确认，请刷新课程核实考勤结果';
+      }
       course.signed = presentIds.length;
       course.done = true;
-      course.status = '已点名';
+      course.status = '已经考勤';
       renderCourses();
       const absentCount = roster.students.length - presentIds.length;
-      return `已提交：出勤 ${presentIds.length} 人，缺勤 ${absentCount} 人`;
+      recordSubmission({
+        kind: 'single',
+        label: course.classCode || course.courseName || '本课程',
+        present: presentIds.length,
+        absent: absentCount,
+      });
+      return `已提交：出勤 ${presentIds.length} 人，缺勤 ${absentCount} 人。提交后不可撤回，如需更正请到校管家处理`;
     },
   });
 }
 
 async function executeCourseBatch(courses, notify) {
-  let completed = 0;
-  const failures = [];
-  for (const course of courses) {
-    try {
-      const data = await api(
-        'POST', '/roster', { key: course.key }, API_TIMEOUTS.roster,
-      );
-      const presentIds = (data.students || []).map((student) => student.id);
-      if (!presentIds.length) throw new Error('该课程没有学员');
-      await api('POST', '/submit', {
-        key: course.key,
-        presentIds,
-        absenceReasons: {},
-        notifyParents: notify,
-      }, API_TIMEOUTS.submit);
-      course.signed = presentIds.length;
-      course.done = true;
-      course.status = '已点名';
-      completed += 1;
-    } catch (error) {
-      if (isSessionError(error)) throw error;
-      failures.push({ course, message: error.message });
-    }
-  }
-  renderCourses();
-  return { completed, failures };
+  return startBatch(courses, notify);
 }
 
 function batchConfirmationBody(courses) {
@@ -977,8 +1323,9 @@ function batchConfirmationBody(courses) {
     `<li><span>${escapeHtml(course.classCode || course.courseName)}</span><span>${course.total} 人</span></li>`
   )).join('');
   return `
-    <p class="confirm-summary">仅处理 ${courses.length} 门待点名课程，共 ${totalPeople} 人。已点名课程不会改变。</p>
+    <p class="confirm-summary">仅处理 ${courses.length} 门待点名课程，共 ${totalPeople} 人。已经考勤课程不会改变。</p>
     <ul class="confirm-list">${courseList}</ul>
+    <p class="confirm-warning">提交后不可撤回；如需更正，请到校管家处理。</p>
     <label class="notify-toggle confirm-notify">
       <input type="checkbox" id="confirmNotify" ${state.notifyParents ? 'checked' : ''}>
       <span>提交后给家长发送签到信息</span>
@@ -986,23 +1333,18 @@ function batchConfirmationBody(courses) {
 }
 
 async function batchAllPresent() {
-  const targets = state.courses.filter(isPending);
-  if (!targets.length) return;
+  const targets = selectedCourses();
+  if (!targets.length) {
+    showToast('请先勾选要考勤的课程', true);
+    return;
+  }
   openConfirm({
-    title: `完成 ${targets.length} 门待点名课程`,
+    title: `完成已选 ${targets.length} 门课程`,
     confirmLabel: '全部设为出勤',
     body: batchConfirmationBody(targets),
     action: async () => {
       const notify = state.notifyParents;
-      const result = await executeCourseBatch(targets, notify);
-      if (result.failures.length) {
-        showBatchFailures(result.failures, notify);
-        return {
-          message: `完成 ${result.completed} 门，${result.failures.length} 门失败，可在列表下方重试`,
-          isError: true,
-        };
-      }
-      return `已完成 ${result.completed} 门课程的考勤`;
+      return executeCourseBatch(targets, notify);
     },
   });
 }
@@ -1016,16 +1358,7 @@ async function retryFailedBatch() {
     body: batchConfirmationBody(courses),
     action: async () => {
       const notify = state.notifyParents;
-      const result = await executeCourseBatch(courses, notify);
-      if (result.failures.length) {
-        showBatchFailures(result.failures, notify);
-        return {
-          message: `完成 ${result.completed} 门，仍有 ${result.failures.length} 门失败`,
-          isError: true,
-        };
-      }
-      clearBatchFailures();
-      return `已重试完成 ${result.completed} 门课程`;
+      return executeCourseBatch(courses, notify);
     },
   });
 }
@@ -1082,7 +1415,15 @@ function handleCourseListChange(event) {
   const course = state.courses[Number(card?.dataset.courseIndex)];
   if (!course) return;
 
-  if (event.target.dataset.action === 'student-attendance') {
+  if (event.target.dataset.action === 'select-course') {
+    if (event.target.checked) {
+      state.selectedKeys.add(course.key);
+    } else {
+      state.selectedKeys.delete(course.key);
+    }
+    card.classList.toggle('is-selected', event.target.checked);
+    renderFilterCounts();
+  } else if (event.target.dataset.action === 'student-attendance') {
     const studentIndex = Number(event.target.closest('.student-row').dataset.studentIndex);
     updateStudent(course, studentIndex, (student) => {
       student.present = event.target.checked;
@@ -1114,6 +1455,9 @@ function bindEvents() {
     button.disabled = false;
   });
   document.getElementById('batchPresentBtn').addEventListener('click', batchAllPresent);
+  document.getElementById('selectAllCourses').addEventListener('change', (event) => {
+    setAllSelected(event.target.checked);
+  });
   document.getElementById('batchRetryBtn').addEventListener('click', retryFailedBatch);
   document.getElementById('courseSearch').addEventListener('input', (event) => {
     state.courseQuery = event.target.value;
@@ -1136,12 +1480,24 @@ function bindEvents() {
     element.addEventListener('click', closeHelp);
   });
   document.getElementById('helpBtn').addEventListener('click', openHelp);
+  document.getElementById('privacyBtn').addEventListener('click', openPrivacy);
+  document.querySelectorAll('[data-action="close-privacy"]').forEach((element) => {
+    element.addEventListener('click', closePrivacy);
+  });
+  document.getElementById('recentSubmissionList').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-copy-submission]');
+    if (button) copySubmission(Number(button.dataset.copySubmission));
+  });
   document.getElementById('confirmSubmitBtn').addEventListener('click', runConfirmAction);
+  document.getElementById('progressDoneBtn').addEventListener('click', closeProgress);
+  document.getElementById('progressCloseBtn').addEventListener('click', closeProgress);
   document.getElementById('serverRetryBtn').addEventListener('click', init);
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       closeHelp();
+      closePrivacy();
       closeConfirm();
+      closeProgress();
     }
   });
 }
@@ -1150,6 +1506,7 @@ function bindEvents() {
 
 async function init() {
   renderToday();
+  renderRecentSubmissions();
   const auth = loadAuth();
   if (auth && auth.username) {
     document.getElementById('usernameInput').value = auth.username;
@@ -1160,6 +1517,7 @@ async function init() {
     state.savedUser = status.savedUser || '';
     if (status.loggedIn) {
       showView(true, status.username || '');
+      if (redirectAfterLogin()) return;
       await loadCourses({ skeleton: true });
       return;
     }
@@ -1171,7 +1529,7 @@ async function init() {
     showLoginEntry(state.savedUser, auth && auth.username ? auth.username : '');
   } catch (error) {
     document.getElementById('serverBanner').hidden = false;
-    document.getElementById('loginCard').hidden = true;
+    // 服务不可用时保留登录卡，避免整页只剩一条横幅；提交失败会给出明确错误。
     document.getElementById('workArea').hidden = true;
   }
 }

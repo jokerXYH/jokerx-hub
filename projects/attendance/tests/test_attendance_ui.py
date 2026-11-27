@@ -77,18 +77,27 @@ def main():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     submitted = []
+    remote_finished = False
 
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True, channel="msedge")
-            page = browser.new_page(viewport={"width": 1440, "height": 1000}, locale="zh-CN")
+            # 系统深色时页面仍保持浅色纸面，与点名结果页「修改考勤状态」弹层一致。
+            page = browser.new_page(
+                viewport={"width": 1440, "height": 1000},
+                locale="zh-CN",
+                color_scheme="dark",
+            )
 
             def api_route(route):
                 path = route.request.url.split("?")[0]
                 if path.endswith("/status"):
                     payload = {"loggedIn": True, "username": "测试账号"}
                 elif path.endswith("/courses"):
-                    payload = {"courses": COURSES}
+                    payload = {"courses": [
+                        dict(course, done=True, signed=3) if remote_finished and index == 1 else course
+                        for index, course in enumerate(COURSES)
+                    ]}
                 elif path.endswith("/roster"):
                     payload = {
                         "students": STUDENTS,
@@ -101,7 +110,8 @@ def main():
                     }
                 elif path.endswith("/submit"):
                     submitted.append(route.request.post_data_json)
-                    payload = {"ok": True, "changed": 1, "total": 3}
+                    payload = {"ok": True, "changed": 1, "total": 3,
+                               "verified": submitted[-1]["key"] != COURSES[1]["key"]}
                 else:
                     payload = {}
                 route.fulfill(
@@ -113,10 +123,41 @@ def main():
             page.route("**/api/**", api_route)
             page.goto(f"http://127.0.0.1:{PORT}/", wait_until="networkidle")
 
+            expect(
+                page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "light",
+                "深色系统下考勤页应保持浅色主题",
+            )
+            expect(
+                page.evaluate("getComputedStyle(document.documentElement).backgroundColor")
+                == "rgb(244, 244, 241)",
+                "考勤页背景应为纸面浅色",
+            )
+
+            page.click("#helpBtn")
+            page.wait_for_selector("#helpDialog:not([hidden])")
+            expect(page.locator(".help-list li").count() == 4, "使用说明步骤数量不正确")
+            steps = page.locator(".help-list b").all_inner_texts()
+            expect(steps == ["登录", "展开课程", "勾选考勤", "核对提交"],
+                   f"使用说明步骤顺序不正确：{steps}")
+            widths = page.eval_on_selector_all(
+                ".help-list span",
+                "spans => spans.map(span => span.getBoundingClientRect().width)",
+            )
+            expect(all(width > 200 for width in widths),
+                   f"使用说明正文被挤进序号列：{widths}")
+            page.locator('#helpDialog [data-action="close-help"]').last.click()
+            page.wait_for_function(
+                "() => document.getElementById('helpDialog').hidden === true",
+                timeout=5000,
+            )
+
             expect(page.locator("#courseSearch").count() == 1, "缺少课程搜索")
             expect(page.locator("#statusFilter").count() == 1, "缺少状态筛选")
             expect(page.locator("#courseList [data-course-card]").count() == 3, "课程卡片数量不正确")
             expect(page.locator("#rosterModal").count() == 0, "名单不应继续使用独立弹窗")
+            done_card = page.locator("[data-course-card]", has_text="英语 C 班").locator(".status-pill")
+            expect(done_card.inner_text().strip() == "已经考勤",
+                   "已考勤课程应显示「已经考勤」")
 
             page.locator("#courseSearch").fill("英语")
             expect(page.locator("#courseList [data-course-card]").count() == 1, "课程搜索未生效")
@@ -176,6 +217,30 @@ def main():
                 "移动端出现横向溢出",
             )
             page.screenshot(path=str(OUT / "mobile.png"), full_page=True)
+
+            # 未确认写入不能显示完成或进入成功记录；刷新可核实远端最终状态。
+            page.locator('[data-course-index="1"] .course-summary').click()
+            page.wait_for_selector("[data-roster-panel]:visible .student-row")
+            page.locator('[data-roster-panel]:visible [data-action="submit-roster"]').click()
+            page.locator("#confirmSubmitBtn").click()
+            page.wait_for_function("() => document.getElementById('confirmDialog').hidden")
+            card = page.locator('[data-course-card][data-course-index="1"]')
+            expect(card.locator('.course-title-line .status-pill').inner_text() == "提交待确认", "未确认提交被误报完成")
+            expect(card.locator('[data-action="select-course"]').is_disabled(), "待确认课程不能重复提交")
+            expect(card.locator('[data-action="submit-roster"]').count() == 0, "待确认名单应只读")
+            expect("待确认" in page.locator('#toast').inner_text(), "未提示刷新核实")
+            page.click("#refreshBtn")
+            page.wait_for_function("() => !document.getElementById('refreshBtn').disabled")
+            expect(card.locator('.course-title-line .status-pill').inner_text() == "提交待确认", "刷新未完成课程丢失待确认状态")
+            expect(page.locator('[data-roster-panel]').count() == 0, "刷新仍保留旧名单缓存展示")
+            remote_finished = True
+            page.click("#refreshBtn")
+            page.wait_for_function("() => !document.getElementById('refreshBtn').disabled")
+            expect(card.locator('.course-title-line .status-pill').inner_text() == "已经考勤", "刷新未反映远端完成状态")
+            card.locator('.course-summary').click()
+            page.wait_for_selector('[data-roster-panel]:visible .student-row')
+            expect(card.locator('.student-attendance-input:disabled').count() == 3, "刷新后未重新加载只读名单")
+            expect(len(submitted) == 2, "刷新核实不应重复提交")
             browser.close()
     finally:
         server.shutdown()

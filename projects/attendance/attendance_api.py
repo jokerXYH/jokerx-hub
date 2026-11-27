@@ -2,6 +2,7 @@
 """校管家纯接口考勤客户端（不依赖 Playwright）。"""
 
 import argparse
+import hashlib
 import http.cookiejar
 import json
 import os
@@ -27,6 +28,13 @@ ABSENCE_REASONS = ("事假", "病假", "旷课")
 DATA_DIR = Path(__file__).resolve().parent / "data"
 STATE_FILE = DATA_DIR / "api_session.json"
 
+# 读请求可有限退避重试；考勤写入只尝试一次，结果不明确时只回读。
+RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
+DEFAULT_RETRIES = 2
+RETRY_BASE_DELAY = 0.4
+CAUSE_CACHE_TTL_SECONDS = 10 * 60
+COURSE_CACHE_TTL_SECONDS = 90
+
 DISPLAY_ONLY_FIELDS = {
     "canCost", "remainAmount", "MachineChecked", "canAttend", "highlight",
     "FreezeCount", "OutAmount", "RemainAmount", "AbsentCauseCount",
@@ -43,12 +51,24 @@ class ApiError(Exception):
     """接口业务异常。"""
 
 
+class ApiRejected(ApiError):
+    """上游明确拒绝请求（不含超时/限流/网关等结果不明确的错误）。"""
+
+
 class ApiLoginFailed(ApiError):
     """账号或密码错误。"""
 
 
 class ApiSessionExpired(ApiError):
     """登录状态失效。"""
+
+
+class ApiConflict(ApiError):
+    """请求冲突：同一幂等标识被用于不同内容，或状态已变化。"""
+
+
+SUBMISSION_CACHE_TTL_SECONDS = 10 * 60
+SUBMISSION_CACHE_MAX = 200
 
 
 def _as_int(value, default=0):
@@ -138,6 +158,25 @@ def _reason_name(value):
     return re.sub(r"^\d+\s*[-：:]\s*", "", str(value or "").strip())
 
 
+def _schedule_info(course):
+    """按当前课次（shiftAmount）找到对应的排课节次 ID 与课程内容。
+
+    校管家 classCheck.js 的 setContent() 会在 shiftScheduleList 里按
+    ShiftAmount 匹配节次；匹配不到时排课 ID 用空 GUID。
+    """
+    course = course or {}
+    amount = _as_int(course.get("shiftAmount"), 0)
+    schedule_id = EMPTY_GUID
+    content = ""
+    for item in course.get("shiftScheduleList") or []:
+        if not isinstance(item, dict):
+            continue
+        if _as_int(item.get("ShiftAmount"), -1) == amount:
+            schedule_id = str(item.get("ID") or EMPTY_GUID)
+            content = str(item.get("Content") or "")
+    return schedule_id, content
+
+
 def build_submit_payload(
         course, present_ids, notify_parents, absence_reasons=None, absence_causes=None):
     """构造与校管家 classCheckForm.js 一致的提交结构。"""
@@ -191,13 +230,15 @@ def build_submit_payload(
         main_teacher = teachers[0]
     main_teacher = main_teacher or {}
 
+    schedule_id, schedule_content = _schedule_info(course)
     return {
         "Students": students,
-        "CourseID": str(course.get("ID") or ""),
+        # GetAttendance 不返回课程 ID，调用方需用 Course/Query 的课程 ID 补进 course["ID"]。
+        "CourseID": str(course.get("ID") or EMPTY_GUID),
         "Describe": str(course.get("describe") or ""),
-        "Content": str(course.get("content") or ""),
-        "shiftAmount": str(course.get("shiftAmount") or ""),
-        "ShiftScheduleID": str(course.get("scheduleId") or EMPTY_GUID),
+        "Content": str(course.get("content") or schedule_content or ""),
+        "shiftAmount": _as_int(course.get("shiftAmount"), 0),
+        "ShiftScheduleID": schedule_id,
         "UpdateTime": str(course.get("updateTime") or ""),
         "Action": 1,
         "Weixin": 1 if notify_parents else 0,
@@ -250,7 +291,9 @@ class ApiWorker:
         self.session_ttl = session_ttl
         self.state_file = Path(state_file) if state_file else STATE_FILE
         self._sessions = {}
+        self._submissions = {}
         self._lock = threading.RLock()
+        self._submission_lock = threading.RLock()
 
     def warmup(self):
         return None
@@ -258,6 +301,7 @@ class ApiWorker:
     def close(self):
         with self._lock:
             self._sessions.clear()
+            self._submissions.clear()
 
     def has_saved_state(self):
         return self.state_file.exists()
@@ -295,7 +339,21 @@ class ApiWorker:
         return urlrequest.build_opener(urlrequest.HTTPCookieProcessor(jar)), jar
 
     @staticmethod
-    def _open(session, method, url, data=None, headers=None, timeout=30):
+    def _retry_delay(attempt, headers=None):
+        """指数退避；网关给出 Retry-After 时优先遵循，但最多等 2 秒。"""
+        delay = RETRY_BASE_DELAY * (2 ** attempt)
+        if headers:
+            raw = headers.get("Retry-After")
+            try:
+                delay = max(delay, min(float(raw), 2.0))
+            except (TypeError, ValueError):
+                pass
+        return min(delay, 2.0)
+
+    @classmethod
+    def _open(
+            cls, session, method, url, data=None, headers=None, timeout=30,
+            retries=DEFAULT_RETRIES):
         request_headers = {
             "User-Agent": USER_AGENT,
             "Accept": "application/json, text/plain, */*",
@@ -303,37 +361,63 @@ class ApiWorker:
             "Referer": session.get("base_url", LOGIN_URL) + "/",
         }
         request_headers.update(headers or {})
-        request = urlrequest.Request(
-            url,
-            data=data,
-            headers=request_headers,
-            method=method,
-        )
-        try:
-            with session["lock"]:
-                with session["opener"].open(request, timeout=timeout) as response:
-                    return response.status, response.read()
-        except urlerror.HTTPError as exc:
-            body = exc.read()
-            if exc.code in (401, 403):
-                raise ApiSessionExpired("登录状态已失效，请重新登录") from exc
-            return exc.code, body
-        except urlerror.URLError as exc:
-            raise ApiError(f"网络连接失败：{_brief(exc.reason)}") from exc
+        attempts = max(1, int(retries) + 1)
+        for attempt in range(attempts):
+            request = urlrequest.Request(
+                url,
+                data=data,
+                headers=request_headers,
+                method=method,
+            )
+            try:
+                with session["lock"]:
+                    with session["opener"].open(request, timeout=timeout) as response:
+                        status = response.status
+                        body = response.read()
+                if status in RETRYABLE_HTTP_STATUS and attempt < attempts - 1:
+                    time.sleep(cls._retry_delay(attempt))
+                    continue
+                return status, body
+            except urlerror.HTTPError as exc:
+                body = exc.read()
+                if exc.code in (401, 403):
+                    raise ApiSessionExpired("登录状态已失效，请重新登录") from exc
+                if exc.code in RETRYABLE_HTTP_STATUS and attempt < attempts - 1:
+                    time.sleep(cls._retry_delay(attempt, exc.headers))
+                    continue
+                return exc.code, body
+            except (urlerror.URLError, TimeoutError, ConnectionError) as exc:
+                if attempt < attempts - 1:
+                    time.sleep(cls._retry_delay(attempt))
+                    continue
+                reason = getattr(exc, "reason", exc)
+                raise ApiError(f"网络连接失败：{_brief(reason)}") from exc
+        raise ApiError("网络连接失败，请稍后重试")
 
-    def _json_request(self, session, method, url, data=None, headers=None):
-        status, raw = self._open(session, method, url, data=data, headers=headers)
+    @classmethod
+    def _json_request(
+            cls, session, method, url, data=None, headers=None,
+            retries=DEFAULT_RETRIES):
+        status, raw = cls._open(
+            session, method, url, data=data, headers=headers, retries=retries)
         try:
             payload = json.loads(raw.decode("utf-8-sig"))
         except (ValueError, UnicodeDecodeError):
             if status in (401, 403):
                 raise ApiSessionExpired("登录状态已失效，请重新登录")
+            if 400 <= status < 500 and status not in (408, 429):
+                raise ApiRejected(f"服务拒绝请求（HTTP {status}）")
+            raise ApiError(f"服务返回异常（HTTP {status}）")
+        if not isinstance(payload, dict):
             raise ApiError(f"服务返回异常（HTTP {status}）")
         code = _as_int(payload.get("ErrorCode"), status)
         if code in (401, 403):
             raise ApiSessionExpired("登录状态已失效，请重新登录")
         if status >= 400 or code != 200:
-            raise ApiError(_brief(payload.get("ErrorMsg") or f"接口请求失败（HTTP {status}）"))
+            error_type = ApiRejected if any(
+                400 <= value < 500 and value not in (408, 429)
+                for value in (status, code)) else ApiError
+            raise error_type(_brief(payload.get("ErrorMsg") or f"接口请求失败（HTTP {status}）"))
         return payload
 
     def _login_session(self, username, password):
@@ -345,6 +429,11 @@ class ApiWorker:
             "username": username,
             "last_used": time.time(),
             "base_url": "",
+            "causes": None,
+            "causes_at": 0,
+            "course_rows": {},
+            "course_rows_at": 0,
+            "course_rows_date": "",
         }
         status, _ = self._open(session, "GET", LOGIN_URL)
         if status >= 400:
@@ -400,7 +489,7 @@ class ApiWorker:
 
     def _save_state(self, session):
         try:
-            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
             cookies = []
             for cookie in session["jar"]:
                 cookies.append({
@@ -411,22 +500,46 @@ class ApiWorker:
                     "secure": bool(cookie.secure),
                     "expires": cookie.expires,
                 })
-            self.state_file.write_text(json.dumps({
+            entry = {
                 "username": session["username"],
                 "base_url": session["base_url"],
                 "cookies": cookies,
                 "savedAt": datetime.now().isoformat(timespec="seconds"),
-            }, ensure_ascii=False), encoding="utf-8")
+            }
+            with self._lock:
+                try:
+                    saved = json.loads(self.state_file.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    saved = {}
+                if not isinstance(saved, dict):
+                    saved = {}
+                accounts = saved.get("accounts") if saved.get("version") == 2 else None
+                accounts = dict(accounts) if isinstance(accounts, dict) else {}
+                if saved.get("username"):
+                    accounts[str(saved["username"])] = saved
+                accounts[session["username"]] = entry
+                self.state_file.write_text(json.dumps({"version": 2, "accounts": accounts},
+                                                     ensure_ascii=False), encoding="utf-8")
         except OSError:
             pass
 
     def _load_saved_session(self, username):
+        username = str(username or "").strip()
+        if not username:
+            return None
         try:
             saved = json.loads(self.state_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        saved_user = str(saved.get("username") or "")
-        if username and saved_user and username != saved_user:
+        if not isinstance(saved, dict):
+            return None
+        if saved.get("version") == 2:
+            accounts = saved.get("accounts") or {}
+            saved = accounts.get(username) if isinstance(accounts, dict) else None
+            if not isinstance(saved, dict):
+                return None
+        saved_user = str(saved.get("username") or "").strip()
+        if username != saved_user:
             return None
         jar = http.cookiejar.CookieJar()
         for item in saved.get("cookies") or []:
@@ -463,6 +576,11 @@ class ApiWorker:
             "username": saved_user or username,
             "last_used": time.time(),
             "base_url": base_url,
+            "causes": None,
+            "causes_at": 0,
+            "course_rows": {},
+            "course_rows_at": 0,
+            "course_rows_date": "",
         }
         try:
             who = self._json_request(session, "GET", f"{base_url}/api/user/whoami")
@@ -539,7 +657,22 @@ class ApiWorker:
         session = self._session(token)
         today = date.today().isoformat()
         rows = self._course_query(session, today, today)
+        self._remember_course_rows(session, today, rows)
         return build_course_list(rows, (session.get("user") or {}).get("ID"))
+
+    def _remember_course_rows(self, session, day, rows):
+        """缓存今日课程元数据：批量提交时无需每门课重复 Course/Query。"""
+        mapping = {}
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            key = str(row.get("ID") or "").strip()
+            if key:
+                mapping[key] = row
+        with session["lock"]:
+            session["course_rows"] = mapping
+            session["course_rows_at"] = time.time()
+            session["course_rows_date"] = day
 
     def list_schedule(self, token, start, end):
         session = self._session(token)
@@ -567,8 +700,17 @@ class ApiWorker:
             raise ApiError("课程名单格式异常")
         return data
 
-    def _absent_causes(self, session):
-        """读取当前校区的缺勤原因字典，避免把中文名称误当成接口 ID。"""
+    def _absent_causes(self, session, refresh=False):
+        """读取当前校区的缺勤原因字典，避免把中文名称误当成接口 ID。
+
+        批量考勤会给多门课程提交，字典在会话内缓存 10 分钟，减少重复请求。
+        """
+        now = time.time()
+        with session["lock"]:
+            cached = session.get("causes")
+            cached_at = session.get("causes_at", 0)
+        if not refresh and cached is not None and now - cached_at < CAUSE_CACHE_TTL_SECONDS:
+            return cached
         user = session.get("user") or {}
         campus_list = user.get("CampusList") or []
         campus_id = str((campus_list[0] or {}).get("ID") or "") if campus_list else ""
@@ -580,10 +722,14 @@ class ApiWorker:
             f"{session['base_url']}/api/Dictionary/Get?"
             + urlparse.urlencode({"type": "ABSENT_CAUSE", "campus": campus_id}),
         )
-        return [
+        causes = [
             item for item in (payload.get("Data") or [])
             if isinstance(item, dict) and _as_int(item.get("Status"), 1) == 1
         ]
+        with session["lock"]:
+            session["causes"] = causes
+            session["causes_at"] = time.time()
+        return causes
 
     def read_roster(self, token, key):
         session = self._session(token)
@@ -602,7 +748,7 @@ class ApiWorker:
             })
         return {
             "students": students,
-            "meta": {},
+            "meta": {"updateTime": str(data.get("updateTime") or "")},
             "absenceReasons": [
                 {
                     "id": str(cause.get("ID") or ""),
@@ -613,40 +759,326 @@ class ApiWorker:
             ],
         }
 
-    def submit_attendance(
-            self, token, key, present_ids, notify_parents, absence_reasons=None):
-        session = self._session(token)
-        data = self._attendance(session, key)
-        if _as_int(data.get("Finished")) != 0:
-            raise ApiError("该课程已经点名，请刷新课程列表")
+    def _find_course_row(self, session, key):
+        """在今日课程行里按课程 ID 找到原始行（GetAttendance 不回传 StartTime）。"""
+        today = date.today().isoformat()
+        with session["lock"]:
+            cached = session.get("course_rows") or {}
+            cached_day = str(session.get("course_rows_date") or "")
+            cached_at = session.get("course_rows_at", 0)
+        if (
+                cached_day == today
+                and str(key) in cached
+                and time.time() - cached_at < COURSE_CACHE_TTL_SECONDS):
+            return cached[str(key)]
+        try:
+            rows = self._course_query(session, today, today)
+        except ApiError:
+            return {}
+        self._remember_course_rows(session, today, rows)
+        for row in rows or []:
+            if isinstance(row, dict) and str(row.get("ID") or "") == str(key):
+                return row
+        return {}
+
+    @staticmethod
+    def _submission_fingerprint(key, present_ids, notify_parents, reasons):
+        """规范化请求指纹：相同业务输入必须得到相同哈希。"""
+        canonical = {
+            "key": str(key),
+            "presentIds": sorted({str(item) for item in (present_ids or [])}),
+            "notifyParents": bool(notify_parents),
+            "absenceReasons": sorted(
+                (str(student_id), str(reason))
+                for student_id, reason in (reasons or {}).items()
+            ),
+        }
+        raw = json.dumps(
+            canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _prune_submission_cache(self):
+        now = time.time()
+        for cache_key, item in list(self._submissions.items()):
+            if item["result"].get("verified") is not False and now - item.get("at", now) > SUBMISSION_CACHE_TTL_SECONDS:
+                self._submissions.pop(cache_key, None)
+        while len(self._submissions) > SUBMISSION_CACHE_MAX:
+            confirmed = [name for name, item in self._submissions.items()
+                         if item["result"].get("verified") is not False]
+            if not confirmed:
+                break
+            oldest = min(
+                confirmed,
+                key=lambda name: self._submissions[name].get("at", 0),
+            )
+            self._submissions.pop(oldest, None)
+
+    def _cache_submission(self, cache_key, fingerprint, result, expected=None):
+        if not cache_key:
+            return
+        with self._lock:
+            self._prune_submission_cache()
+            self._submissions[cache_key] = {
+                "fingerprint": fingerprint,
+                "result": dict(result),
+                "at": time.time(),
+                "expected": expected,
+            }
+
+    @staticmethod
+    def _state_matches(data, expected):
+        """只有课程已完成且学生出勤、扣费、缺勤原因均一致才确认。"""
+        if _as_int((data or {}).get("Finished"), -1) != 1:
+            return False
+        students = [
+            item for item in ((data or {}).get("students") or [])
+            if isinstance(item, dict) and item.get("ID")
+        ]
+        wanted = {str(item["ID"]): item for item in expected.get("Students") or []}
+        actual = {str(item["ID"]): item for item in students}
+        if not students or set(actual) != set(wanted) or len(actual) != len(students):
+            return False
+        for student_id, target in wanted.items():
+            item = actual[student_id]
+            for field in ("IsAttend", "IsCost", "IsDayFeeCost"):
+                if field in target and _as_int(item.get(field), -1) != _as_int(target[field], -1):
+                    return False
+            for field in ("AbsentCauseID", "AbsentCauseName"):
+                value, wanted_value = str(item.get(field) or ""), str(target.get(field) or "")
+                if field == "AbsentCauseID":
+                    value = "" if value == EMPTY_GUID else value
+                    wanted_value = "" if wanted_value == EMPTY_GUID else wanted_value
+                else:
+                    value, wanted_value = _reason_name(value), _reason_name(wanted_value)
+                if value != wanted_value:
+                    return False
+        return True
+
+    def _read_submitted_state(self, session, key, expected, attempts=2):
+        """提交结果不明确时回读名单；返回 True/False，读不到返回 None。"""
+        for attempt in range(max(1, attempts)):
+            try:
+                data = self._attendance(session, key)
+            except ApiSessionExpired:
+                raise
+            except ApiError:
+                data = None
+            if data is not None:
+                matched = self._state_matches(data, expected)
+                if matched or attempt + 1 == attempts:
+                    return matched
+            if attempt + 1 < attempts:
+                time.sleep(0.2)
+        return None
+
+    def _submit_loaded(
+            self, session, key, present_ids, notify_parents, absence_reasons,
+            request_id, expected_update_time, data=None):
+        # 整个“检查 -> 写一次 -> 回读 -> 缓存”串行，跨设备的相同账号请求也不能重复写。
+        with self._submission_lock:
+            return self._submit_matching(
+                session, key, present_ids, notify_parents, absence_reasons,
+                request_id, expected_update_time, data)
+
+    def _submit_matching(
+            self, session, key, present_ids, notify_parents, absence_reasons,
+            request_id, expected_update_time, data=None):
+        """提交已读取（或现读）的名单；批量与单课程共用同一条写入路径。"""
+        wanted = sorted({str(item) for item in (present_ids or [])})
+        reasons = {
+            str(student_id): str(reason)
+            for student_id, reason in (absence_reasons or {}).items()
+        }
+        request_id = str(request_id or "").strip()[:128]
+        fingerprint = self._submission_fingerprint(
+            key, wanted, notify_parents, reasons)
+        cache_key = None
+        if request_id:
+            cache_key = (str(session.get("username") or key), request_id)
+            with self._lock:
+                self._prune_submission_cache()
+                cached = self._submissions.get(cache_key)
+            if cached:
+                if cached["fingerprint"] != fingerprint:
+                    raise ApiConflict(
+                        "同一请求标识的提交内容不一致，请刷新后重试")
+                result = dict(cached["result"])
+                if result.get("verified") is False:
+                    result["verified"] = self._read_submitted_state(
+                        session, key, cached["expected"]) is True
+                    self._cache_submission(cache_key, fingerprint, result, cached["expected"])
+                result["cached"] = True
+                return result
+
+        if cache_key is None:
+            # 兼容旧客户端未传 requestId：仍记录未知结果，避免再次发起同课程写入。
+            cache_key = (str(session.get("username") or key), f"implicit:{fingerprint}")
+
+        # 用户刷新/批量重试可能生成新 requestId；未确认的同课程写入也只允许回读。
+        with self._lock:
+            pending = next(((name, item) for name, item in self._submissions.items()
+                            if name[0] == str(session.get("username") or key)
+                            and item["result"].get("verified") is False
+                            and str((item.get("expected") or {}).get("CourseID")) == str(key)), None)
+        if pending:
+            pending_key, item = pending
+            if item["fingerprint"] != fingerprint:
+                raise ApiConflict("上次提交仍待确认，请刷新核实后再操作")
+            result = dict(item["result"])
+            result["verified"] = self._read_submitted_state(session, key, item["expected"]) is True
+            self._cache_submission(pending_key, fingerprint, result, item["expected"])
+            result.update(cached=True, requestId=request_id)
+            return result
+
+        if data is None:
+            data = self._attendance(session, key)
         original = {
             str(item.get("ID") or ""): _as_int(item.get("IsAttend"))
             for item in (data.get("students") or []) if isinstance(item, dict)
         }
-        causes = self._absent_causes(session)
+        wanted_set = set(wanted)
+        unknown = sorted(wanted_set - set(original))
+        if unknown:
+            preview = "、".join(unknown[:3])
+            more = f" 等 {len(unknown)} 个" if len(unknown) > 3 else ""
+            raise ApiError(
+                f"名单中不存在学号：{preview}{more}，请刷新课程后重试")
+        unknown_reason_ids = sorted(set(reasons) - set(original))
+        if unknown_reason_ids:
+            preview = "、".join(unknown_reason_ids[:3])
+            raise ApiError(
+                f"缺勤原因对应了未知学号：{preview}，请刷新课程后重试")
+
+        causes = self._absent_causes(session) if reasons else []
+        payload = build_submit_payload(
+            data, wanted, notify_parents, absence_reasons=reasons, absence_causes=causes)
+        # 首次全缺勤也必须写入以完成课程；已完成且业务状态一致才跳过。
+        if self._state_matches(data, payload):
+            result = {
+                "ok": True,
+                "changed": 0,
+                "total": len(original),
+                "unchanged": True,
+                "verified": True,
+                "requestId": request_id,
+            }
+            self._cache_submission(cache_key, fingerprint, result)
+            return result
+
+        expected_update_time = str(expected_update_time or "").strip()
+        if expected_update_time and expected_update_time != str(
+                data.get("updateTime") or "").strip():
+            raise ApiConflict("名单已发生变化，请刷新后重试")
+
+        if _as_int(data.get("Finished")) != 0:
+            raise ApiError("该课程已经考勤，请刷新课程列表")
+        # GetAttendance 的 Data 不含课程 ID 与起止时间：补上，提交结构才与校管家前端一致。
+        row = self._find_course_row(session, key)
+        data = dict(data)
+        data["ID"] = str(key)
+        if row:
+            if not data.get("StartTime"):
+                data["StartTime"] = row.get("StartTime")
+            if not data.get("EndTime"):
+                data["EndTime"] = row.get("EndTime")
+            if not data.get("updateTime"):
+                data["updateTime"] = row.get("UpdateTime")
         payload = build_submit_payload(
             data,
-            present_ids,
+            wanted,
             notify_parents,
-            absence_reasons=absence_reasons,
+            absence_reasons=reasons,
             absence_causes=causes,
         )
-        self._json_request(
-            session,
-            "POST",
-            f"{session['base_url']}/api/Course/SetAttendance",
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json; charset=UTF-8",
-                "Referer": f"{session['base_url']}/",
-            },
-        )
-        wanted = {str(item) for item in (present_ids or [])}
+        # 校管家前端用 jQuery $.ajax({data: {data: JSON.stringify(payload)}}) 提交，
+        # 即 JSON 放在表单字段 data 里（application/x-www-form-urlencoded），
+        # 不是裸 JSON 请求体；传错格式服务端拿不到 data，会直接 400。
+        form = urlparse.urlencode({"data": json.dumps(payload, ensure_ascii=False)})
         changed = sum(
             1 for student_id, before in original.items()
-            if before != (1 if student_id in wanted else 0)
+            if before != (1 if student_id in wanted_set else 0)
         )
-        return {"ok": True, "changed": changed, "total": len(original)}
+        recovered = False
+        warning = ""
+        # Record intent before writing: even an expired readback must not permit
+        # a second charge/notification after the user signs in again.
+        self._cache_submission(cache_key, fingerprint, {
+            "ok": True, "changed": changed, "total": len(original),
+            "unchanged": False, "verified": False, "recovered": False,
+            "requestId": request_id,
+        }, payload)
+        try:
+            # 写操作可能触发扣费/通知；超时或网关失败也不能盲重试。
+            self._json_request(
+                session,
+                "POST",
+                f"{session['base_url']}/api/Course/SetAttendance",
+                data=form.encode("utf-8"),
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                    "Referer": f"{session['base_url']}/",
+                },
+                retries=0,
+            )
+        except ApiSessionExpired:
+            raise
+        except ApiRejected:
+            with self._lock:
+                self._submissions.pop(cache_key, None)
+            raise
+        except ApiError as error:
+            matched = self._read_submitted_state(session, key, payload)
+            recovered = matched is True
+            warning = str(error)
+
+        verified = True
+        if not recovered and not warning:
+            matched = self._read_submitted_state(session, key, payload)
+            verified = matched is True
+        elif not recovered:
+            verified = False
+
+        result = {
+            "ok": True,
+            "changed": changed,
+            "total": len(original),
+            "unchanged": False,
+            "verified": verified,
+            "recovered": recovered,
+            "requestId": request_id,
+        }
+        if warning:
+            result["warning"] = warning
+        self._cache_submission(cache_key, fingerprint, result, payload)
+        return result
+
+    def submit_attendance(
+            self, token, key, present_ids, notify_parents,
+            absence_reasons=None, request_id="", expected_update_time=""):
+        session = self._session(token)
+        return self._submit_loaded(
+            session, key, present_ids, notify_parents, absence_reasons,
+            request_id, expected_update_time)
+
+    def complete_all_present(
+            self, token, key, notify_parents=False, request_id=""):
+        with self._submission_lock:
+            return self._complete_all_present(token, key, notify_parents, request_id)
+
+    def _complete_all_present(self, token, key, notify_parents=False, request_id=""):
+        """批量考勤单门课：一次读取名单后全部出勤，避免重复 GetAttendance。"""
+        session = self._session(token)
+        data = self._attendance(session, key)
+        students = [
+            item for item in (data.get("students") or [])
+            if isinstance(item, dict) and item.get("ID")
+        ]
+        if not students:
+            raise ApiError("该课程没有学员")
+        present_ids = [str(item.get("ID")) for item in students]
+        return self._submit_loaded(
+            session, key, present_ids, notify_parents, {}, request_id, "",
+            data=data)
 
 
 def _load_config(path):

@@ -2,13 +2,13 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>考勤 · 校管家</title>
   <meta name="description" content="展开课程名单，批量完成校管家考勤">
-  <meta name="theme-color" content="#f5f5f7">
+  <meta name="theme-color" content="#f4f4f1">
   <meta name="referrer" content="no-referrer">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='15' fill='%230071e3'/><path d='M18 21h28v27H18z' fill='none' stroke='white' stroke-width='3'/><path d='M25 16v9M39 16v9M24 34l5 5 11-11' fill='none' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/></svg>">
-  <link rel="stylesheet" href="style.css?v=5">
+  <link rel="stylesheet" href="style.css?v=11">
 </head>
 <body>
   <div id="serverBanner" class="banner" role="alert" hidden>
@@ -33,6 +33,7 @@
         </span>
       </a>
       <div class="header-actions">
+        <button class="text-button header-help" id="privacyBtn" type="button">数据说明</button>
         <button class="text-button header-help" id="helpBtn" type="button">使用说明</button>
         <div class="user-area" id="userArea" hidden>
           <span class="user-avatar" id="userAvatar" aria-hidden="true">考</span>
@@ -44,7 +45,7 @@
   </header>
 
   <main class="app-shell">
-    <section id="loginCard" class="auth-view" hidden>
+    <section id="loginCard" class="auth-view">
       <div class="auth-promise">
         <p class="eyebrow">今日考勤</p>
         <h1>今日课程考勤</h1>
@@ -91,7 +92,7 @@
           </button>
           <button class="button button--primary" id="batchPresentBtn" type="button" disabled>
             <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 11a3.2 3.2 0 1 0 0-6.4A3.2 3.2 0 0 0 8 11Z"/><path d="M2.8 19.2c.3-3.2 2.4-5.2 5.2-5.2s4.9 2 5.2 5.2"/><path d="m15.5 8 1.6 1.6 3.1-3.1"/></svg>
-            <span>待点名全勤</span>
+            <span>一键完成待点名</span>
           </button>
         </div>
       </div>
@@ -104,10 +105,15 @@
             <input id="courseSearch" type="search" autocomplete="off" placeholder="搜索班级、教室或老师">
             <span class="visually-hidden">搜索课程</span>
           </label>
+          <label class="select-all-toggle">
+            <input type="checkbox" id="selectAllCourses">
+            <span>全选待点名</span>
+          </label>
+          <span class="selected-count" id="selectedCount">已选 0 门</span>
           <div class="segmented" id="statusFilter" role="group" aria-label="按点名状态筛选">
             <button type="button" data-filter="all" aria-pressed="true">全部 <span data-count="all">0</span></button>
             <button type="button" data-filter="pending" aria-pressed="false">待点名 <span data-count="pending">0</span></button>
-            <button type="button" data-filter="done" aria-pressed="false">已点名 <span data-count="done">0</span></button>
+            <button type="button" data-filter="done" aria-pressed="false">已经考勤 <span data-count="done">0</span></button>
           </div>
         </div>
 
@@ -130,6 +136,17 @@
           </div>
           <button class="button button--quiet" id="batchRetryBtn" type="button">重试失败项</button>
         </div>
+      </section>
+
+      <section class="recent-submissions" id="recentSubmissions" hidden aria-labelledby="recentSubmissionsTitle">
+        <div class="recent-head">
+          <div>
+            <p class="eyebrow">提交记录</p>
+            <h2 id="recentSubmissionsTitle">最近提交</h2>
+          </div>
+          <p class="recent-note">提交后不可撤回；如需更正，请到校管家处理。</p>
+        </div>
+        <div id="recentSubmissionList"></div>
       </section>
     </section>
   </main>
@@ -155,6 +172,40 @@
     </section>
   </div>
 
+  <div class="dialog-layer" id="progressDialog" hidden>
+    <div class="dialog-backdrop"></div>
+    <section class="confirm-sheet progress-sheet" role="dialog" aria-modal="true"
+      aria-labelledby="progressTitle">
+      <header class="confirm-head">
+        <div>
+          <p class="eyebrow">考勤进度</p>
+          <h2 id="progressTitle">正在完成考勤</h2>
+        </div>
+        <button class="icon-button" id="progressCloseBtn" type="button" aria-label="关闭进度"
+          disabled>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </header>
+      <div class="progress-summary">
+        <strong id="progressCount">0/0 门</strong>
+        <span id="progressPercent">0%</span>
+      </div>
+      <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100"
+        aria-valuenow="0" id="progressTrack">
+        <span id="progressBar"></span>
+      </div>
+      <p class="progress-message" id="progressMessage" role="status" aria-live="polite">
+        正在准备课程…
+      </p>
+      <ul class="progress-list" id="progressList"></ul>
+      <footer class="confirm-actions">
+        <button class="button button--primary" id="progressDoneBtn" type="button" disabled>
+          正在处理…
+        </button>
+      </footer>
+    </section>
+  </div>
+
   <div class="dialog-layer" id="helpDialog" hidden>
     <div class="dialog-backdrop" data-action="close-help"></div>
     <section class="confirm-sheet help-sheet" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
@@ -171,7 +222,7 @@
         <li><b>登录</b><span>使用校管家账号。密码不保存；本人设备下次打开可免密恢复。</span></li>
         <li><b>展开课程</b><span>按教室查看今日课程，点课程行展开名单。</span></li>
         <li><b>勾选考勤</b><span>默认沿用实际出勤状态；可搜索、批量调整，并为缺勤学员选择原因。</span></li>
-        <li><b>核对提交</b><span>确认出勤与缺勤人数后再提交。已点名课程默认只读。</span></li>
+        <li><b>核对提交</b><span>确认出勤与缺勤人数后提交。批量考勤会显示逐门进度，失败项可重试；已经考勤课程默认只读。</span></li>
       </ol>
       <footer class="confirm-actions">
         <button class="button button--primary" type="button" data-action="close-help">知道了</button>
@@ -179,8 +230,33 @@
     </section>
   </div>
 
+  <div class="dialog-layer" id="privacyDialog" hidden>
+    <div class="dialog-backdrop" data-action="close-privacy"></div>
+    <section class="confirm-sheet help-sheet" role="dialog" aria-modal="true" aria-labelledby="privacyTitle">
+      <header class="confirm-head">
+        <div>
+          <p class="eyebrow">数据说明</p>
+          <h2 id="privacyTitle">数据去了哪里</h2>
+        </div>
+        <button class="icon-button" type="button" data-action="close-privacy" aria-label="关闭数据说明">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </header>
+      <div class="privacy-copy">
+        <p><b>点名记录</b>：存在本机；登录 School 后，已结束场次可按账号同步到云端。不会回写 School。</p>
+        <p><b>考勤</b>：由老师确认后提交到校管家。提交后本系统只读，不能撤回；需要更正请到校管家处理。</p>
+        <p><b>待办与课表</b>：待办只在本机浏览器；课表同步只读取上课日期，不上传待办内容。</p>
+        <p><b>账号</b>：网页端不保存密码；App 只在本机保存校管家账号，便于下次登录，不上传服务器。</p>
+        <p class="privacy-foot">历史记录保留 180 天 / 每设备最多 50 场；清除浏览器数据前请先导出备份。</p>
+      </div>
+      <footer class="confirm-actions">
+        <button class="button button--primary" type="button" data-action="close-privacy">知道了</button>
+      </footer>
+    </section>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
-  <script src="app.js?v=4"></script>
+  <script src="app.js?v=10"></script>
   <script src="../jx-back-guard.js"></script>
 </body>
 </html>
