@@ -759,7 +759,7 @@ class ApiWorker:
             ],
         }
 
-    def _find_course_row(self, session, key):
+    def _find_course_row(self, session, key, refresh=False):
         """在今日课程行里按课程 ID 找到原始行（GetAttendance 不回传 StartTime）。"""
         today = date.today().isoformat()
         with session["lock"]:
@@ -767,12 +767,14 @@ class ApiWorker:
             cached_day = str(session.get("course_rows_date") or "")
             cached_at = session.get("course_rows_at", 0)
         if (
-                cached_day == today
+                not refresh and cached_day == today
                 and str(key) in cached
                 and time.time() - cached_at < COURSE_CACHE_TTL_SECONDS):
             return cached[str(key)]
         try:
             rows = self._course_query(session, today, today)
+        except ApiSessionExpired:
+            raise
         except ApiError:
             return {}
         self._remember_course_rows(session, today, rows)
@@ -780,6 +782,12 @@ class ApiWorker:
             if isinstance(row, dict) and str(row.get("ID") or "") == str(key):
                 return row
         return {}
+
+    def _with_attendance_finished(self, session, key, data):
+        if data.get("Finished") in (None, ""):
+            row = self._find_course_row(session, key, refresh=True)
+            return {**data, "Finished": row.get("Finished")}
+        return data
 
     @staticmethod
     def _submission_fingerprint(key, present_ids, notify_parents, reasons):
@@ -859,6 +867,7 @@ class ApiWorker:
         for attempt in range(max(1, attempts)):
             try:
                 data = self._attendance(session, key)
+                data = self._with_attendance_finished(session, key, data)
             except ApiSessionExpired:
                 raise
             except ApiError:
@@ -932,6 +941,7 @@ class ApiWorker:
 
         if data is None:
             data = self._attendance(session, key)
+        data = self._with_attendance_finished(session, key, data)
         original = {
             str(item.get("ID") or ""): _as_int(item.get("IsAttend"))
             for item in (data.get("students") or []) if isinstance(item, dict)
@@ -970,7 +980,10 @@ class ApiWorker:
                 data.get("updateTime") or "").strip():
             raise ApiConflict("名单已发生变化，请刷新后重试")
 
-        if _as_int(data.get("Finished")) != 0:
+        finished = _as_int(data.get("Finished"), -1)
+        if finished == -1:
+            raise ApiError("暂时无法确认课程考勤状态，请刷新课程后重试")
+        if finished != 0:
             raise ApiError("该课程已经考勤，请刷新课程列表")
         # GetAttendance 的 Data 不含课程 ID 与起止时间：补上，提交结构才与校管家前端一致。
         row = self._find_course_row(session, key)
