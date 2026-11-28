@@ -152,6 +152,13 @@ svg {
   transition: color 0.18s ease;
 }
 
+@media (max-width: 600px) {
+  .header-inner .back-link, .header-inner .text-button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
 .back-link svg {
   width: 17px;
   height: 17px;

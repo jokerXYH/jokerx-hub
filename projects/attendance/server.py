@@ -230,12 +230,14 @@ class SessionRegistry:
         """写盘失败只影响下次的免密体验，不影响本次登录（静默）。"""
         try:
             self._tokens_file.parent.mkdir(parents=True, exist_ok=True)
-            self._tokens_file.write_text(
+            temp = self._tokens_file.with_suffix(".tmp")
+            temp.write_text(
                 json.dumps({
                     "version": self.KNOWN_TOKENS_VERSION,
-                    "tokens": dict(list(self._known.items())[-KNOWN_TOKENS_MAX:]),
+                    "tokens": self._known,
                 }, ensure_ascii=False),
                 encoding="utf-8")
+            temp.replace(self._tokens_file)
         except OSError:
             pass
 
@@ -250,6 +252,8 @@ class SessionRegistry:
         with self._lock:
             self._known.pop(entry, None)
             self._known[entry] = username
+            while len(self._known) > KNOWN_TOKENS_MAX:
+                del self._known[next(iter(self._known))]
             self._save_known()
 
     def forget(self, token):
@@ -593,8 +597,9 @@ class ApiHandler(SimpleHTTPRequestHandler):
         if length <= 0 or length > MAX_JSON_BODY_BYTES:
             return None
         try:
-            return json.loads(self.rfile.read(length).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            return body if isinstance(body, dict) else None
+        except (ValueError, RecursionError):
             return None
 
     def _require_login(self):
@@ -862,7 +867,11 @@ class ApiHandler(SimpleHTTPRequestHandler):
             self._send_json(400, {"error": "缺少课程标识"})
             return
         # 出勤名单：仅接受字符串学号；去重并排序，保证同一输入得到相同规范顺序。
-        present_ids = sorted({str(x) for x in (body.get("presentIds") or [])})
+        raw_ids = body.get("presentIds", [])
+        if not isinstance(raw_ids, list) or any(type(x) not in (str, int) for x in raw_ids):
+            self._send_json(400, {"error": "出勤名单格式有误"})
+            return
+        present_ids = sorted({str(x) for x in raw_ids})
         notify = bool(body.get("notifyParents"))
         request_id = str(body.get("clientRequestId") or "").strip()
         expected_update_time = str(body.get("expectedUpdateTime") or "").strip()
@@ -988,8 +997,9 @@ class ApiHandler(SimpleHTTPRequestHandler):
 
 # ---------------- 入口 ----------------
 class SingleInstanceServer(ThreadingHTTPServer):
-    """禁用端口复用：重复启动会明确报「端口已占用」，避免两实例抢流量。"""
-    allow_reuse_address = False
+    """POSIX 服务可跨 TIME_WAIT 重启，Windows 禁用地址复用，均只允许单实例监听。"""
+    allow_reuse_address = os.name != "nt"
+    allow_reuse_port = False
 
 
 def resolve_runtime_config(environ=None):

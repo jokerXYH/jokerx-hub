@@ -200,6 +200,13 @@ button:focus-visible {
   transition: color 0.2s ease, border-color 0.2s ease, transform 0.08s ease;
 }
 
+@media (max-width: 600px) {
+  .theme-toggle, .view-toggle {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
 /* 点按轻反馈（与卡片一致的触屏手感） */
 .theme-toggle:active,
 .view-toggle:active {
@@ -667,7 +674,7 @@ a.kbd-active {
 /* ---------- 手机端适配 ---------- */
 @media (max-width: 640px) {
   .app {
-    padding: 28px max(20px, env(safe-area-inset-right)) max(56px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+    padding: max(28px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(56px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
   }
 
   .topbar {

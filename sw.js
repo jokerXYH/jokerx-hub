@@ -17,7 +17,7 @@ self.addEventListener('install', function () {
 self.addEventListener('activate', function (event) {
   event.waitUntil((async function () {
     const keys = await caches.keys();
-    await Promise.all(keys.filter(function (k) { return k !== CACHE; })
+    await Promise.all(keys.filter(function (k) { return k.startsWith('jokerx-hub-v') && k !== CACHE; })
       .map(function (k) { return caches.delete(k); }));
     await self.clients.claim();
   })());
@@ -47,7 +47,8 @@ self.addEventListener('fetch', function (event) {
       }
       return res;
     } catch (err) {
-      const cached = await caches.match(req, { ignoreSearch: true });
+      const cache = await caches.open(CACHE);
+      const cached = await cache.match(req) || await cache.match(req, { ignoreSearch: true });
       if (cached) return cached;
       throw err;
     }
