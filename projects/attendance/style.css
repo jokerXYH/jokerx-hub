@@ -1,3 +1,4 @@
+/* Hallmark · modern-minimal · built: the project · redesign: polish · attendance register */
 /* ============================================================
    考勤 · 校管家
    一个连续的工作区、清晰的时间层级、克制的状态色。
@@ -14,6 +15,7 @@
   --ink-3: #66666c;
   --line: #e3e5ea;
   --line-strong: #d1d5db;
+  --input-border: #7c8590;
   --blue: #0071e3;
   --blue-deep: #0062c4;
   --blue-soft: #eaf4ff;
@@ -37,11 +39,6 @@
 
 html {
   background: var(--bg);
-  background-image:
-    linear-gradient(to right, rgba(55, 68, 95, 0.035) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(55, 68, 95, 0.035) 1px, transparent 1px);
-  background-size: 64px 64px;
-  background-attachment: fixed;
   color: var(--ink);
   font-family: var(--font);
   -webkit-text-size-adjust: 100%;
@@ -127,9 +124,8 @@ svg {
   position: sticky;
   top: 0;
   z-index: 20;
-  background: rgba(244, 244, 241, 0.92);
+  background: var(--bg);
   border-bottom: 1px solid var(--line);
-  backdrop-filter: blur(12px);
 }
 
 .header-inner {
@@ -251,15 +247,17 @@ svg {
 }
 
 .text-button {
+  min-height: 32px;
   padding: 2px 0;
   background: transparent;
-  color: var(--blue);
+  color: var(--blue-deep);
   cursor: pointer;
   font-size: 13px;
 }
 
 .text-button:hover {
-  color: var(--blue-deep);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .app-shell {
@@ -278,24 +276,23 @@ svg {
 
 .auth-view {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(340px, 390px);
-  align-items: center;
-  gap: clamp(32px, 5vw, 64px);
-  min-height: calc(100vh - 220px);
+  gap: 20px;
+  width: min(100%, 468px);
+  margin: 0 auto;
 }
 
 .auth-promise h1 {
   max-width: 440px;
   margin: 0;
-  font-size: clamp(28px, 3.2vw, 36px);
+  font-size: 28px;
   font-weight: 500;
   letter-spacing: -0.02em;
   line-height: 1.15;
 }
 
-.auth-promise > p:not(.eyebrow) {
+.auth-promise > p {
   max-width: 420px;
-  margin: 14px 0 0;
+  margin: 8px 0 0;
   color: var(--ink-2);
   font-size: 14px;
   line-height: 1.7;
@@ -360,10 +357,10 @@ svg {
 
 .field-input {
   width: 100%;
-  height: 42px;
+  min-height: 44px;
   padding: 0 12px;
-  background: var(--surface-soft);
-  border: 1px solid var(--line);
+  background: var(--surface);
+  border: 1px solid var(--input-border);
   border-radius: 8px;
   font-size: 14px;
   outline: none;
@@ -371,7 +368,7 @@ svg {
 }
 
 .field-input::placeholder {
-  color: #aaaab0;
+  color: var(--ink-3);
 }
 
 .field-input:focus {
@@ -1356,7 +1353,7 @@ svg {
 }
 
 .confirm-summary {
-  margin: 14px 0 0;
+  margin: 8px 0 0;
   color: var(--ink-2);
   font-size: 13px;
 }
@@ -1526,17 +1523,7 @@ svg {
   }
 
   .auth-view {
-    grid-template-columns: 1fr;
-    gap: 30px;
-    min-height: 0;
-  }
-
-  .auth-promise h1 {
-    font-size: clamp(28px, 7vw, 36px);
-  }
-
-  .auth-card {
-    max-width: 520px;
+    gap: 16px;
   }
 
   .page-heading {

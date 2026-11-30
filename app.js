@@ -221,7 +221,7 @@
         '<span class="card-body">' +
           '<span class="card-name">' + escapeHtml(link.name || '未命名') + '</span>' +
           (link.desc ? '<span class="card-desc">' + escapeHtml(link.desc) + '</span>' : '') +
-          '<span class="card-host">' + hostHtml(link.url) + '</span>' +
+          '<span class="card-host' + (isExternal ? ' card-host--external' : '') + '">' + hostHtml(link.url) + '</span>' +
         '</span>' +
       '</a>' +
       pinButton(link, pinned) +

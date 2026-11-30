@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#f4f4f1">
   <meta name="referrer" content="no-referrer">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='15' fill='%230071e3'/><path d='M18 21h28v27H18z' fill='none' stroke='white' stroke-width='3'/><path d='M25 16v9M39 16v9M24 34l5 5 11-11' fill='none' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/></svg>">
-  <link rel="stylesheet" href="style.css?v=11">
+  <link rel="stylesheet" href="style.css?v=12">
 </head>
 <body>
   <div id="serverBanner" class="banner" role="alert" hidden>
@@ -47,7 +47,6 @@
   <main class="app-shell">
     <section id="loginCard" class="auth-view">
       <div class="auth-promise">
-        <p class="eyebrow">今日考勤</p>
         <h1>今日课程考勤</h1>
         <p>登录后读取今天的课程与学员名单，核对出勤情况再提交。</p>
       </div>
@@ -141,10 +140,9 @@
       <section class="recent-submissions" id="recentSubmissions" hidden aria-labelledby="recentSubmissionsTitle">
         <div class="recent-head">
           <div>
-            <p class="eyebrow">提交记录</p>
             <h2 id="recentSubmissionsTitle">最近提交</h2>
           </div>
-          <p class="recent-note">提交后不可撤回；如需更正，请到校管家处理。</p>
+          <p class="recent-note">提交后不可撤回。如需更正，请到校管家处理。</p>
         </div>
         <div id="recentSubmissionList"></div>
       </section>

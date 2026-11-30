@@ -1,13 +1,4 @@
-/* ============================================================
-   Joker X 中转站 · 样式表
-   苹果风：浅灰底 / 白色圆角卡片 / 细腻阴影 / 苹果蓝点睛
-   主题：html[data-theme="light" | "dark"]，深色变量直接写在
-   html[data-theme="dark"] 选择器上，不嵌套 :root。
-   全部使用扁平选择器，兼容旧内核浏览器。
-
-   圆角：黄金比例（斐波那契）8 / 13 / 21，逐级 ×1.618
-         --r-1 小元素 · --r-2 图标位/搜索框/按钮 · --r-3 卡片
-   ============================================================ */
+/* Joker X 中转站。浅色和深色使用共享的页面颜色。 */
 
 /* 品牌艺术衬线：Playfair Display（本地文件，wght 变量轴；斜体 600 用于字标） */
 @font-face {
@@ -31,7 +22,7 @@
 
   /* 浅灰底 / 白色卡片 / 文字 */
   --bg: var(--ui-bg);
-  --bg-glow: radial-gradient(1100px 520px at 50% -160px, rgba(255, 255, 255, 0.9), rgba(255, 255, 255, 0) 66%);
+
   --card: var(--ui-surface);
   --ink: var(--ui-text);
   --ink-2: var(--ui-text-secondary);
@@ -40,8 +31,8 @@
   /* 卡片描边与阴影 */
   --card-border: var(--ui-border);
   --card-border-hover: var(--ui-border-strong);
-  --card-shadow: var(--ui-shadow-card);
-  --card-shadow-hover: 0 2px 4px rgba(0, 0, 0, 0.05), 0 16px 40px rgba(0, 0, 0, 0.10);
+  --card-shadow: none;
+
 
   /* 图标位底色 */
   --icon-bg: var(--ui-surface-muted);
@@ -56,7 +47,7 @@
   /* 黄金比例圆角 */
   --r-1: var(--ui-radius-sm);
   --r-2: var(--ui-radius-md);
-  --r-3: var(--ui-radius-xl);
+  --r-3: 12px;
 
   --font: var(--ui-font-sans);
 
@@ -69,8 +60,7 @@
 html[data-theme="dark"] {
   color-scheme: dark;
 
-  --bg-glow: radial-gradient(1100px 520px at 50% -160px, rgba(255, 255, 255, 0.07), rgba(0, 0, 0, 0) 66%);
-  --card-shadow-hover: 0 2px 4px rgba(0, 0, 0, 0.6), 0 16px 40px rgba(0, 0, 0, 0.55);
+
 
 }
 
@@ -92,10 +82,8 @@ body {
   font-size: 14px;
   line-height: 1.5;
   background-color: var(--bg);
-  background-image: var(--bg-glow);
-  background-repeat: no-repeat;
   color: var(--ink);
-  overflow-x: hidden;
+  overflow-x: clip;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   transition: background-color 0.3s ease, color 0.3s ease;
@@ -273,10 +261,9 @@ html[data-view="icons"] .view-icon--grid { display: block; }
   color: var(--ink-2);
 }
 
-/* ---------- 搜索（居中悬浮框） ---------- */
+/* ---------- 搜索 ---------- */
 .search-wrap {
-  max-width: 560px;
-  margin: 26px auto 0;
+  margin: 24px auto 0;
 }
 
 .search-box {
@@ -295,7 +282,8 @@ html[data-view="icons"] .view-icon--grid { display: block; }
 /* 聚焦：苹果式蓝色光环 */
 .search-box:focus-within {
   border-color: var(--accent);
-  box-shadow: 0 0 0 4px var(--focus-ring);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .search-icon {
@@ -339,41 +327,84 @@ html[data-view="icons"] .view-icon--grid { display: block; }
 
 /* ---------- 目录分区 ---------- */
 .sections {
-  margin-top: 46px;
+  margin-top: 24px;
 }
 
 .group + .group {
-  margin-top: 38px;
+  margin-top: 28px;
 }
 
 .group-title {
   display: flex;
   align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
+  gap: 8px;
   margin-bottom: 12px;
 }
 
 .group-name {
-  font-size: 13px;
+  font-size: 16px;
   font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--ink-2);
+  color: var(--ink);
 }
 
 .group-count {
-  font-family: 'Playfair Display', Georgia, serif;
-  font-size: 15px;
+  font-size: 11px;
   color: var(--ink-3);
   font-variant-numeric: tabular-nums;
+}
+
+/* 同组入口共享一个边框。站内工具仍保留独立图标卡片。 */
+.card-grid:has(.card-host--external) {
+  gap: 0;
+  border: 1px solid var(--card-border);
+  border-radius: var(--r-3);
+  background: var(--card);
+  color: var(--ink);
+}
+
+.card-grid:has(.card-host--external) .card {
+  min-width: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  transform: none;
+}
+
+.card-grid:has(.card-host--external) > li {
+  box-shadow: inset 0 -1px var(--line);
+}
+
+.card-grid:has(.card-host--external) > li:last-child {
+  box-shadow: none;
+}
+
+.card-grid:has(.card-host--external) a:focus-visible,
+.card-grid:has(.card-host--external) .kbd-active {
+  outline-offset: -3px;
+}
+
+@media (hover: hover) {
+  .card-grid:has(.card-host--external) .card:hover {
+    background: var(--icon-bg);
+  }
+}
+
+@media (min-width: 641px) {
+  .card-grid:has(.card-host--external) > li:nth-child(odd) {
+    border-right: 1px solid var(--line);
+  }
+
+  .card-grid:has(.card-host--external) > li:nth-last-child(2):nth-child(odd) {
+    box-shadow: none;
+  }
 }
 
 /* ---------- 卡片 ---------- */
 .card-grid {
   list-style: none;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
 }
 
 .card-grid > li {
@@ -384,8 +415,9 @@ html[data-view="icons"] .view-icon--grid { display: block; }
   flex: 1;
   display: flex;
   align-items: center;
-  gap: 16px;
-  padding: 18px;
+  gap: 12px;
+  min-width: 0;
+  padding: 12px 16px;
   background: var(--card);
   border: 1px solid var(--card-border);
   border-radius: var(--r-3);
@@ -395,11 +427,10 @@ html[data-view="icons"] .view-icon--grid { display: block; }
               border-color 0.3s ease;
 }
 
-/* 悬停：轻微上浮 + 阴影加深，仅在支持 hover 的设备上生效 */
+/* 支持悬停的设备用底色反馈 */
 @media (hover: hover) {
   .card:hover {
-    transform: translateY(-1px);
-    box-shadow: var(--card-shadow-hover);
+    background: var(--icon-bg);
     border-color: var(--card-border-hover);
   }
 }
@@ -508,8 +539,7 @@ html[data-theme="dark"] .card-icon img.mark-invert {
 
 @media (hover: hover) {
   .icon-item:hover {
-    transform: translateY(-1px);
-    box-shadow: var(--card-shadow-hover);
+    background: var(--icon-bg);
     border-color: var(--card-border-hover);
   }
 }
