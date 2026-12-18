@@ -412,7 +412,7 @@ class BrowserWorker:
         if not STATE_FILE.exists():
             return False
         meta = self._read_state_meta()
-        if username and meta.get("username") and meta["username"] != username:
+        if not username or not isinstance(meta, dict) or meta.get("username") != username:
             return False   # 账号不符：不允许串号
         context = None
         try:
@@ -495,6 +495,7 @@ class BrowserWorker:
         """（工作线程内）把登录态落盘，供服务重启 / 后续会话免密恢复。"""
         try:
             STATE_DIR.mkdir(parents=True, exist_ok=True)
+            STATE_META.unlink(missing_ok=True)
             context.storage_state(path=str(STATE_FILE))
             STATE_META.write_text(
                 json.dumps(
@@ -928,11 +929,16 @@ class BrowserWorker:
         page = self._require_page(token)
         self._ensure_attendance_page(page)
         self._open_roster_modal(page, key)
-        students = self._read_modal_rows(page)
-        meta = self._read_modal_meta(page)
-        # 点「取消」关闭，确保不产生任何数据变更
-        self._cancel_modal(page)
-        self._wait_modal(page, visible=False)
+        try:
+            students = self._read_modal_rows(page)
+            meta = self._read_modal_meta(page)
+        finally:
+            # 点「取消」关闭，确保不产生任何数据变更且异常时不残留弹窗
+            self._cancel_modal(page)
+            try:
+                self._wait_modal(page, visible=False)
+            except Exception:  # noqa: BLE001
+                pass
         return {"students": students, "meta": meta}
 
     @staticmethod
@@ -1037,41 +1043,45 @@ class BrowserWorker:
         page = self._require_page(token)
         self._ensure_attendance_page(page)
         self._open_roster_modal(page, key)
-
-        students = self._read_modal_rows(page)
-        if not students:
-            self._cancel_modal(page)
-            raise AttendanceError("该课程没有学员，无法点名")
-
-        unknown = self._unknown_present_ids(students, present_ids)
-        if unknown:
-            self._cancel_modal(page)
-            preview = "、".join(unknown[:3])
-            more = f" 等 {len(unknown)} 个" if len(unknown) > 3 else ""
-            raise AttendanceError(
-                f"名单中不存在学号：{preview}{more}，请刷新课程后重试")
-
-        changed = self._apply_present_flags(page, students, present_ids)
-        for index, student in enumerate(students):
-            reason = absence_reasons.get(student["id"])
-            if (
-                    student["id"] not in present_ids
-                    and reason
-                    and student.get("reason") != reason):
-                self._set_absence_reason(page, index, reason)
-        self._set_parent_notify(page, notify_parents)
-
-        # 提交
-        self._click_modal_button(page, "confirm-attendance")
-
+        submitted = False
         try:
-            self._wait_modal(page, visible=False)
-        except PWTimeout as error:
-            # 未能关闭：多半是校验未通过（如缺勤缺原因），保留现场并报错
-            self._cancel_modal(page)
-            raise AttendanceError(
-                "提交未成功：弹窗仍处于打开状态，请检查是否有必填项（如缺勤原因）"
-            ) from error
+            students = self._read_modal_rows(page)
+            if not students:
+                raise AttendanceError("该课程没有学员，无法点名")
+
+            unknown = self._unknown_present_ids(students, present_ids)
+            if unknown:
+                preview = "、".join(unknown[:3])
+                more = f" 等 {len(unknown)} 个" if len(unknown) > 3 else ""
+                raise AttendanceError(
+                    f"名单中不存在学号：{preview}{more}，请刷新课程后重试")
+
+            changed = self._apply_present_flags(page, students, present_ids)
+            for index, student in enumerate(students):
+                reason = absence_reasons.get(student["id"])
+                if (
+                        student["id"] not in present_ids
+                        and reason
+                        and student.get("reason") != reason):
+                    self._set_absence_reason(page, index, reason)
+            self._set_parent_notify(page, notify_parents)
+
+            # 提交
+            self._click_modal_button(page, "confirm-attendance")
+            submitted = True
+
+            try:
+                self._wait_modal(page, visible=False)
+            except PWTimeout as error:
+                # 未能关闭：多半是校验未通过（如缺勤缺原因），保留现场并报错
+                self._cancel_modal(page)
+                raise AttendanceError(
+                    "提交未成功：弹窗仍处于打开状态，请检查是否有必填项（如缺勤原因）"
+                ) from error
+        except Exception:
+            if not submitted:
+                self._cancel_modal(page)
+            raise
 
         return {"ok": True, "changed": changed, "total": len(students)}
 

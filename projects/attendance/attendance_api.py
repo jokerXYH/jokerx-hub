@@ -334,9 +334,17 @@ class ApiWorker:
         return session
 
     @staticmethod
-    def _opener(jar=None):
+    def _is_loopback_url(url):
+        host = (urlparse.urlsplit(str(url or "")).hostname or "").strip().lower()
+        return host in ("127.0.0.1", "localhost", "::1")
+
+    @staticmethod
+    def _opener(jar=None, bypass_proxy=False):
         jar = jar or http.cookiejar.CookieJar()
-        return urlrequest.build_opener(urlrequest.HTTPCookieProcessor(jar)), jar
+        handlers = [urlrequest.HTTPCookieProcessor(jar)]
+        if bypass_proxy:
+            handlers.insert(0, urlrequest.ProxyHandler({}))
+        return urlrequest.build_opener(*handlers), jar
 
     @staticmethod
     def _retry_delay(attempt, headers=None):
@@ -371,7 +379,13 @@ class ApiWorker:
             )
             try:
                 with session["lock"]:
-                    with session["opener"].open(request, timeout=timeout) as response:
+                    opener = session["opener"]
+                    if cls._is_loopback_url(url):
+                        opener = session.get("_loopback_opener")
+                        if opener is None:
+                            opener, _ = cls._opener(session.get("jar"), bypass_proxy=True)
+                            session["_loopback_opener"] = opener
+                    with opener.open(request, timeout=timeout) as response:
                         status = response.status
                         body = response.read()
                 if status in RETRYABLE_HTTP_STATUS and attempt < attempts - 1:
@@ -379,7 +393,10 @@ class ApiWorker:
                     continue
                 return status, body
             except urlerror.HTTPError as exc:
-                body = exc.read()
+                try:
+                    body = exc.read()
+                finally:
+                    exc.close()
                 if exc.code in (401, 403):
                     raise ApiSessionExpired("登录状态已失效，请重新登录") from exc
                 if exc.code in RETRYABLE_HTTP_STATUS and attempt < attempts - 1:
@@ -437,7 +454,7 @@ class ApiWorker:
         }
         status, _ = self._open(session, "GET", LOGIN_URL)
         if status >= 400:
-            raise ApiLoginFailed(f"登录页访问失败（HTTP {status}）")
+            raise ApiError(f"登录页访问失败（HTTP {status}）")
         data = urlparse.urlencode({
             "name": username,
             "pwd": password,
@@ -454,7 +471,7 @@ class ApiWorker:
                     "Referer": LOGIN_URL,
                 },
             )
-        except ApiError as exc:
+        except (ApiRejected, ApiSessionExpired) as exc:
             raise ApiLoginFailed(str(exc)) from exc
 
         host_text = str(payload.get("ErrorMsg") or "").strip()
@@ -462,7 +479,7 @@ class ApiWorker:
             host_text if "://" in host_text else f"https://{host_text}"
         ).hostname or ""
         host = host.replace("xgjtms", "xiaogj")
-        if not host.endswith("xiaogj.com"):
+        if host != "xiaogj.com" and not host.endswith(".xiaogj.com"):
             raise ApiLoginFailed("登录后未取得有效机构地址")
         base_url = f"https://{host}"
         session["base_url"] = base_url
@@ -479,7 +496,7 @@ class ApiWorker:
             headers={"Referer": LOGIN_URL},
         )
         if status >= 400:
-            raise ApiLoginFailed(f"机构登录失败（HTTP {status}）")
+            raise ApiError(f"机构登录失败（HTTP {status}）")
         who = self._json_request(session, "GET", f"{base_url}/api/user/whoami")
         user = who.get("Data") or {}
         if not user.get("ID"):
@@ -518,8 +535,12 @@ class ApiWorker:
                 if saved.get("username"):
                     accounts[str(saved["username"])] = saved
                 accounts[session["username"]] = entry
-                self.state_file.write_text(json.dumps({"version": 2, "accounts": accounts},
-                                                     ensure_ascii=False), encoding="utf-8")
+                temp = self.state_file.with_suffix(f".{os.urandom(8).hex()}.tmp")
+                try:
+                    temp.write_text(json.dumps({"version": 2, "accounts": accounts}, ensure_ascii=False), encoding="utf-8")
+                    temp.replace(self.state_file)
+                finally:
+                    temp.unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -528,7 +549,8 @@ class ApiWorker:
         if not username:
             return None
         try:
-            saved = json.loads(self.state_file.read_text(encoding="utf-8"))
+            with self._lock:
+                saved = json.loads(self.state_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
         if not isinstance(saved, dict):
@@ -567,7 +589,7 @@ class ApiWorker:
             ))
         opener, jar = self._opener(jar)
         base_url = str(saved.get("base_url") or "").rstrip("/")
-        if not base_url:
+        if not re.fullmatch(r"https://(?:[a-z0-9-]+\.)*xiaogj\.com", base_url):
             return None
         session = {
             "opener": opener,
@@ -808,13 +830,14 @@ class ApiWorker:
     def _prune_submission_cache(self):
         now = time.time()
         for cache_key, item in list(self._submissions.items()):
-            if item["result"].get("verified") is not False and now - item.get("at", now) > SUBMISSION_CACHE_TTL_SECONDS:
+            ttl = 12 * 3600 if item["result"].get("verified") is False else SUBMISSION_CACHE_TTL_SECONDS
+            if now - item.get("at", now) > ttl:
                 self._submissions.pop(cache_key, None)
         while len(self._submissions) > SUBMISSION_CACHE_MAX:
             confirmed = [name for name, item in self._submissions.items()
                          if item["result"].get("verified") is not False]
             if not confirmed:
-                break
+                confirmed = list(self._submissions)
             oldest = min(
                 confirmed,
                 key=lambda name: self._submissions[name].get("at", 0),

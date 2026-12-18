@@ -98,6 +98,7 @@ class _MockXiaogjHandler(BaseHTTPRequestHandler):
                 "TotalCount": 1,
                 "Data": [{
                     "ID": "course-1",
+                    "Finished": 0,
                     "StartTime": "2026-11-01T10:20:00",
                     "EndTime": "2026-11-01T11:50:00",
                     "UpdateTime": "2026-11-01T09:00:00",
@@ -168,10 +169,11 @@ class SubmitRequestFormatTest(unittest.TestCase):
 class _FakeApiWorker(ApiWorker):
     """复用 ApiWorker 的幂等/无变化逻辑，但不连接网络。"""
 
-    def __init__(self, attend_state=(0, 0), finished=0):
+    def __init__(self, attend_state=(0, 0), finished=0, finish_in_roster=True):
         super().__init__()
         self._attend_state = list(attend_state)
         self.finished = finished
+        self.finish_in_roster = finish_in_roster
         self.set_calls = 0
         self._submitted_students = None
 
@@ -192,7 +194,7 @@ class _FakeApiWorker(ApiWorker):
                 "StudentStatus": 0,
             })
         return {
-            "Finished": self.finished,
+            **({"Finished": self.finished} if self.finish_in_roster else {}),
             "students": self._submitted_students if self._submitted_students is not None else students,
             "updateTime": "2026-11-01T09:55:00",
             "content": "",
@@ -203,8 +205,8 @@ class _FakeApiWorker(ApiWorker):
             ],
         }
 
-    def _find_course_row(self, session, key):
-        return {}
+    def _find_course_row(self, session, key, refresh=False):
+        return {"Finished": self.finished if refresh else 0}
 
     def _absent_causes(self, session):
         return [{"ID": "cause-1", "Value": "事假", "Status": 1}]
@@ -273,7 +275,7 @@ class SubmitDeterminismTest(unittest.TestCase):
         self.assertEqual(worker.set_calls, 0)
 
     def test_finished_with_changes_is_rejected(self):
-        worker = _FakeApiWorker(attend_state=(0, 0), finished=1)
+        worker = _FakeApiWorker(attend_state=(0, 0), finished=1, finish_in_roster=False)
         with self.assertRaisesRegex(ApiError, "已经考勤"):
             worker.submit_attendance(
                 "t", "course-1", ["student-1"], False, {})
@@ -295,11 +297,12 @@ class SubmitDeterminismTest(unittest.TestCase):
         self.assertEqual(worker.set_calls, 0)
 
     def test_matching_expected_update_time_succeeds(self):
-        worker = _FakeApiWorker(attend_state=(0, 0))
+        worker = _FakeApiWorker(attend_state=(0, 0), finish_in_roster=False)
         result = worker.submit_attendance(
             "t", "course-1", ["student-1"], False, {},
             expected_update_time="2026-11-01T09:55:00")
         self.assertEqual(result["changed"], 1)
+        self.assertTrue(result["verified"])
         self.assertEqual(worker.set_calls, 1)
 
     def test_noop_ignores_stale_update_time(self):

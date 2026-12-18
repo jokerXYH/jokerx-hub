@@ -510,7 +510,7 @@
 
   async function loadWeather(city) {
     const cached = weatherCacheGet();
-    if (cached) applyWeather(cached);
+    if (cached && cached.city === (city.name || '')) return applyWeather(cached);
     try {
       const r = await fetch('https://api.open-meteo.com/v1/forecast?latitude=' + city.lat + '&longitude=' + city.lon + '&current=temperature_2m,weather_code');
       if (!r.ok) return;

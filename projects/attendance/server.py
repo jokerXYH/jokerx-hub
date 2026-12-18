@@ -45,6 +45,7 @@ import os
 import re
 import sys
 import threading
+import socket
 import time
 import urllib.parse
 import uuid
@@ -99,7 +100,7 @@ STATIC_ALLOWED_SUFFIXES = {
 }
 
 # 禁止对外访问的目录名
-STATIC_BLOCKED_DIRS = {"tests", "venv", "__pycache__", "fonts"}
+STATIC_BLOCKED_DIRS = {"data", "tests", "venv", "__pycache__", "fonts"}
 
 # 登录限流：窗口内失败达到上限即锁定来源，抵御暴力破解
 LOGIN_MAX_FAILURES = 5
@@ -279,7 +280,13 @@ class SessionRegistry:
 
     def username(self, token):
         """返回用户名；未登录返回空串。"""
-        return self.worker.username_of(token)
+        with self._lock:
+            last = self._last_used.get(token)
+            if last is not None and time.time() - last > self.ttl:
+                self._last_used.pop(token, None)
+                self.worker.drop(token)
+                return ""
+            return self.worker.username_of(token)
 
     def touch(self, token):
         with self._lock:
@@ -475,9 +482,12 @@ def _prune_batch_jobs(now=None):
             BATCH_JOBS.pop(job_id, None)
         while len(BATCH_JOBS) > BATCH_JOB_MAX:
             oldest = min(
-                BATCH_JOBS,
+                (key for key, job in BATCH_JOBS.items() if job.finished_at),
+                default=None,
                 key=lambda job_id: BATCH_JOBS[job_id].created_at,
             )
+            if oldest is None:
+                break
             BATCH_JOBS.pop(oldest, None)
 
 
@@ -588,6 +598,25 @@ class ApiHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def finish(self):
+        try:
+            if getattr(self, "command", None) == "POST" and not getattr(self, "_body_read", False):
+                try:
+                    self.wfile.flush()
+                    self.connection.shutdown(socket.SHUT_WR)
+                    self.connection.settimeout(0.25)
+                    remaining = min(int(self.headers.get("Content-Length", 0)), 1024 * 1024)
+                    deadline = time.monotonic() + 0.5
+                    while remaining > 0 and time.monotonic() < deadline:
+                        chunk = self.rfile.read1(min(65536, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                except (AttributeError, OSError, ValueError):
+                    pass
+        finally:
+            super().finish()
+
     def _read_json_body(self):
         """读取并解析请求体 JSON；空 / 超长 / 解析失败均返回 None。"""
         try:
@@ -597,7 +626,9 @@ class ApiHandler(SimpleHTTPRequestHandler):
         if length <= 0 or length > MAX_JSON_BODY_BYTES:
             return None
         try:
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            raw = self.rfile.read(length)
+            self._body_read = True
+            body = json.loads(raw.decode("utf-8"), parse_constant=lambda _: None)
             return body if isinstance(body, dict) else None
         except (ValueError, RecursionError):
             return None
@@ -643,7 +674,7 @@ class ApiHandler(SimpleHTTPRequestHandler):
         if normalized.startswith("..") or "/../" in normalized:
             return False
         parts = [p for p in normalized.split("/") if p not in ("", ".")]
-        if any(p in STATIC_BLOCKED_DIRS for p in parts):
+        if any(p.startswith(".") or p.lower() in STATIC_BLOCKED_DIRS for p in parts):
             return False
         last = parts[-1] if parts else "index.html"
         if "." not in last:

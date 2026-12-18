@@ -414,6 +414,9 @@ async function handleLogout() {
 }
 
 function handleSessionExpiry() {
+  document.getElementById('progressDialog').hidden = true;
+  closeConfirm();
+  document.body.style.overflow = '';
   clearAuth();
   showView(false);
   showLoginEntry(state.savedUser);

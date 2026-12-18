@@ -55,7 +55,7 @@ class RestoreBindingTests(unittest.TestCase):
         self.assertFalse(server.SessionRegistry(self.worker, tokens_file=self.path).is_known("device-token"))
 
     def test_saved_session_requires_explicit_matching_account(self):
-        self.path.write_text(json.dumps({"username": "bob", "base_url": "https://mock.invalid", "cookies": []}))
+        self.path.write_text(json.dumps({"username": "bob", "base_url": "https://mock.xiaogj.com", "cookies": []}))
         worker = ApiWorker(state_file=self.path)
         with patch.object(worker, "_json_request", return_value={"Data": {"ID": "bob-id"}}) as upstream:
             self.assertIsNone(worker._load_saved_session(""))
@@ -66,7 +66,7 @@ class RestoreBindingTests(unittest.TestCase):
     def test_saving_other_account_keeps_each_account_isolated(self):
         worker = ApiWorker(state_file=self.path)
         for username in ("alice", "bob"):
-            worker._save_state({"username": username, "base_url": "https://mock.invalid", "jar": http.cookiejar.CookieJar()})
+            worker._save_state({"username": username, "base_url": "https://mock.xiaogj.com", "jar": http.cookiejar.CookieJar()})
         with patch.object(worker, "_json_request", return_value={"Data": {"ID": "mock-id"}}):
             alice = worker._load_saved_session("alice")
             self.assertIsNotNone(alice)
@@ -77,7 +77,7 @@ class RestoreBindingTests(unittest.TestCase):
         self.path.write_text("[]")
         worker = ApiWorker(state_file=self.path)
         with patch.object(worker, "_login_session", return_value={
-                "username": "alice", "base_url": "https://mock.invalid", "jar": http.cookiejar.CookieJar()}):
+                "username": "alice", "base_url": "https://mock.xiaogj.com", "jar": http.cookiejar.CookieJar()}):
             try:
                 worker.login("device-token", "alice", "fake-password")
             except Exception as error:
